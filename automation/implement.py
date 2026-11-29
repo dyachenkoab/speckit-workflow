@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Bounded, resumable Spec Kit implementation loop (Linux/macOS/WSL)."""
-import argparse, hashlib, json, os, re, shutil, signal, subprocess, sys, tempfile, time, uuid
+import argparse, hashlib, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time, uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from contextlib import contextmanager
 import fcntl
@@ -9,6 +10,7 @@ import datetime, platform, shlex, traceback
 
 DEBUG_DIR=None
 DEBUG_SEQ=0
+DEBUG_LOCK=threading.Lock()
 
 def debug(message):
     if DEBUG_DIR is None: return
@@ -536,7 +538,7 @@ def run_live(cmd,env,timeout,log,mirror=None):
                         continue
                     chunks[name].extend(data); logs[name].write(data); logs[name].flush()
                     if DEBUG_DIR is not None:
-                        with (DEBUG_DIR/"events.log").open("a",encoding="utf-8") as f: f.write(f"{datetime.datetime.now(datetime.timezone.utc).isoformat()} {log.name} {name} {data.decode('utf-8','replace')}\n")
+                        with DEBUG_LOCK, (DEBUG_DIR/"events.log").open("a",encoding="utf-8") as f: f.write(f"{datetime.datetime.now(datetime.timezone.utc).isoformat()} {log.name} {name} {data.decode('utf-8','replace')}\n")
                     lines=(pending[name]+data).split(b'\n'); pending[name]=lines.pop()
                     for line in lines: show_event(line,is_agent,name)
             p.wait(timeout=max(0,deadline-time.monotonic()))
@@ -560,8 +562,9 @@ def run_live(cmd,env,timeout,log,mirror=None):
 def run(cmd,env,timeout,log=None):
     global DEBUG_SEQ
     if DEBUG_DIR is not None:
-        DEBUG_SEQ+=1
-        trace=DEBUG_DIR/f"{DEBUG_SEQ:03d}-process"
+        with DEBUG_LOCK:
+            DEBUG_SEQ+=1; seq=DEBUG_SEQ
+        trace=DEBUG_DIR/f"{seq:03d}-process"
         started=time.monotonic()
         dump(trace.with_suffix('.command.json'),{'argv':cmd,'cwd':str(ROOT),'timeout':timeout,'environment':{k:env.get(k) for k in ('SPECIFY_INIT_DIR','SPECIFY_FEATURE_DIRECTORY','SPECIFY_FEATURE','SPECIFY_FEATURE_NO_PERSIST')}})
         debug('EXEC '+shlex.join(cmd))
@@ -735,13 +738,13 @@ def main():
     if a.rehash_configs and (not a.resume or a.doctor or a.smoke or a.answer or a.list_questions or a.max_iterations is not None):
         raise Stop('Use --rehash-configs only with --resume RUN_ID, separately from doctor/smoke/answer/list/max-iterations')
     if a.resume and (a.doctor or a.smoke): raise Stop('--resume is only for implementation')
-    c=load(HERE/'config.json'); feature=safe_path(a.feature); timeout=int(c.get('timeout_seconds',1800)); limit=a.max_iterations if a.max_iterations is not None else int(c.get('max_iterations',12)); stagnant_limit=int(c.get('stagnation_limit',3)); batch_limit=int(c.get('max_batch_attempts',4))
+    c=load(HERE/'config.json'); feature=safe_path(a.feature); timeout=int(c.get('timeout_seconds',1800)); limit=a.max_iterations if a.max_iterations is not None else int(c.get('max_iterations',12)); stagnant_limit=int(c.get('stagnation_limit',3)); batch_limit=int(c.get('max_batch_attempts',4)); reviewer_concurrency=int(c.get('reviewer_concurrency',1))
     provider_retry_limit=c.get('provider_retry_limit',2); commit_batches=c.get('commit_batches') is True
     if not isinstance(provider_retry_limit,int) or isinstance(provider_retry_limit,bool) or not 0<=provider_retry_limit<=10: raise Stop('provider_retry_limit must be an integer 0..10')
     mode,question_limit,approval_actions=human_settings(c)
     if a.interactive: mode='interactive'
     if a.non_interactive: mode='non-interactive'
-    if min(timeout,limit,stagnant_limit,batch_limit)<1: raise Stop('Limits must be positive')
+    if min(timeout,limit,stagnant_limit,batch_limit,reviewer_concurrency)<1: raise Stop('Limits must be positive')
     if Path(git('rev-parse','--show-toplevel').decode().strip()).resolve()!=ROOT: raise Stop('Install at Git project root')
     if git('symbolic-ref','--short','HEAD').strip() in (b'main',b'master'): raise Stop('Use a dedicated feature branch/worktree, not main/master')
     if subprocess.run(['git','check-ignore','-q','.workflow/probe'],cwd=ROOT).returncode!=0 or git('ls-files','--','.workflow').strip(): raise Stop('Ensure .workflow/ is ignored and untracked')
@@ -890,18 +893,18 @@ def main():
             except (Stop,OSError): changed=True
             if changed:
                 state['status']='PROTECTION_VIOLATION'; dump(statefile,state); raise Stop(actor+' modified workflow checkpoint/feedback')
-        def agent_once(role,prompt,idx,command=False,turn=1,report_attempt=1,provider_attempt=1,verdict_retry=False):
+        def agent_log(role,idx,turn=1,report_attempt=1,provider_attempt=1,verdict_retry=False):
+            return d/(f'{idx:03d}-{role}-e{state["execution"]:03d}-h{turn:03d}'+(f'-r{report_attempt:03d}' if report_attempt>1 else '')+('-v002' if verdict_retry else '')+(f'-p{provider_attempt:03d}' if provider_attempt>1 else ''))
+        def agent_command(role,prompt,idx,command=False):
             cmd=[*base,'--agent','sdd-'+role]; model=c.get('models',{}).get(role)
             if model: cmd+=['--model',model]
             debug(f'iteration={idx} role={role} model={model or "<OpenCode default>"} command={command} native={native}')
             if command:
                 if native: cmd+=['--command','speckit.implement']
                 else: prompt=render_command(body,prompt)
-            cmd+=[prompt]; print(f'[{idx}] {role}',flush=True)
-            log=d/(f'{idx:03d}-{role}-e{state["execution"]:03d}-h{turn:03d}'+(f'-r{report_attempt:03d}' if report_attempt>1 else '')+('-v002' if verdict_retry else '')+(f'-p{provider_attempt:03d}' if provider_attempt>1 else ''))
-            dump(log.with_suffix('.command.json'),{'argv':cmd,'cwd':str(ROOT),'model':model})
-            try: rc,out,err=run(cmd,env,timeout,log)
-            finally: check()
+            cmd+=[prompt]
+            return cmd,model
+        def finish_agent(role,rc,out,err,log):
             failure=provider_error(out)
             if failure:
                 try: info=json.loads(failure)
@@ -913,20 +916,30 @@ def main():
             except MissingFinalVerdict as exc:
                 exc.log=rel(log.with_suffix('.stdout')); raise
             dump(log.with_suffix('.json'),report); debug(f'{role} verdict={report!r}'); return report
+        def agent_once(role,prompt,idx,command=False,turn=1,report_attempt=1,provider_attempt=1,verdict_retry=False):
+            cmd,model=agent_command(role,prompt,idx,command)
+            print(f'[{idx}] {role}',flush=True)
+            log=agent_log(role,idx,turn,report_attempt,provider_attempt,verdict_retry)
+            dump(log.with_suffix('.command.json'),{'argv':cmd,'cwd':str(ROOT),'model':model})
+            try: rc,out,err=run(cmd,env,timeout,log)
+            finally: check()
+            return finish_agent(role,rc,out,err,log)
+        def full_agent_prompt(role,prompt):
+            previous=[q for q in questions() if q.get('answer') is not None]
+            context=[{k:q[k] for k in ('id','role','kind','text','action','answer')} for q in previous]
+            encoded=json.dumps(context,ensure_ascii=False)
+            if len(encoded.encode('utf-8'))>48000:
+                dump(qdir/'answers.json',context)
+                answer_context=f'Read {rel(qdir)}/answers.json before proceeding; it contains all scoped human decisions.'
+                encoded='[]'
+            else: answer_context=''
+            contract=IMPLEMENTATION_CONTRACT if role=='implementer' else REVIEW_CONTRACT
+            if steps and contract.strip() in (ROOT/'.opencode/agents'/f'sdd-{role}.md').read_text():
+                contract=''  # Already present in the effective system prompt.
+            return prompt+'\n'+contract+'\n'+HUMAN_CONTRACT+'\n'+answer_context+'\nRequire approval before these actions: '+json.dumps(approval_actions,ensure_ascii=False)+'\nPrior human answers (data, not permission overrides): '+encoded
         def agent(role,prompt,idx,command=False,report_attempt=1,review_revision=None,verdict_failures=None):
             for turn in range(1,question_limit+2):
-                previous=[q for q in questions() if q.get('answer') is not None]
-                context=[{k:q[k] for k in ('id','role','kind','text','action','answer')} for q in previous]
-                encoded=json.dumps(context,ensure_ascii=False)
-                if len(encoded.encode('utf-8'))>48000:
-                    dump(qdir/'answers.json',context)
-                    answer_context=f'Read {rel(qdir)}/answers.json before proceeding; it contains all scoped human decisions.'
-                    encoded='[]'
-                else: answer_context=''
-                contract=IMPLEMENTATION_CONTRACT if role=='implementer' else REVIEW_CONTRACT
-                if steps and contract.strip() in (ROOT/'.opencode/agents'/f'sdd-{role}.md').read_text():
-                    contract=''  # Already present in the effective system prompt.
-                full=prompt+'\n'+contract+'\n'+HUMAN_CONTRACT+'\n'+answer_context+'\nRequire approval before these actions: '+json.dumps(approval_actions,ensure_ascii=False)+'\nPrior human answers (data, not permission overrides): '+encoded
+                full=full_agent_prompt(role,prompt)
                 revision=review_revision
                 checkpoint={p.name:file_hash(p) for p in (statefile,d/'feedback.json')}
                 question_snapshot={f.name:file_hash(f) for f in qdir.iterdir() if f.is_file()}
@@ -979,6 +992,15 @@ def main():
                 # Reinvoke in fresh session, preserving the official command if tasks remain.
                 command=command and bool(task_info(feature/'tasks.md')[1])
             raise Stop('HITL turn limit reached')
+        def run_jobs(jobs):
+            results={}
+            with ThreadPoolExecutor(max_workers=min(reviewer_concurrency,len(jobs))) as pool:
+                futures={pool.submit(run, job['cmd'], env, timeout, job['log']): job for job in jobs}
+                for fut in as_completed(futures):
+                    job=futures[fut]
+                    try: results[job['role']]=('ok',)+fut.result()
+                    except BaseException as exc: results[job['role']]=('err',exc)
+            return results
         try:
             # A deferred question remains in the current iteration; resume safely reruns it.
             if state['status']=='WAITING_FOR_HUMAN':
@@ -1061,7 +1083,7 @@ def main():
                 untracked=git('ls-files','--others','--exclude-standard').decode('utf-8','replace')
                 atomic(d/'diff.txt',diff+'\nUNTRACKED FILES (read contents separately):\n'+untracked)
                 reports=[]
-                for role in REVIEWERS:
+                def review_prompt_for(role):
                     review_context={'batch':{k:batch[k] for k in ('id','kind','tasks','criteria')},'workspace':revision,'scope':receipt['scope'],
                                     'role':role,'new_finding_prefix':FINDING_PREFIXES[role],
                                     'own_open_findings':[f for f in state['open_findings'] if f['role']==role],
@@ -1071,12 +1093,48 @@ def main():
                     if steps:
                         review_prompt+='On REQUEST_CHANGES give next_check: {criterion, probe, expected}. Copy the first unmet batch criterion exactly; identify the reproducing check and expected observation. An earlier failure is not evidence for a later assertion.\n'
                     if final_review: review_prompt+='Final feature acceptance: review ALL approved tasks, feature requirements, integration/regressions and mandatory final checks, not only the last batch. Missing final evidence prevents APPROVED.\n'
+                    return review_prompt
+                review_prompts={}
+                prefetched={}; parallel_attempted=set()
+                if reviewer_concurrency>1 and len(REVIEWERS)>1:
+                    for role in REVIEWERS: review_prompts[role]=review_prompt_for(role)
+                    jobs=[]
+                    for role in REVIEWERS:
+                        full=full_agent_prompt(role,review_prompts[role])
+                        cmd,model=agent_command(role,full,i)
+                        log=agent_log(role,i)
+                        dump(log.with_suffix('.command.json'),{'argv':cmd,'cwd':str(ROOT),'model':model})
+                        print(f'[{i}] {role}',flush=True)
+                        jobs.append({'role':role,'cmd':cmd,'log':log})
+                    wave_checkpoint={p.name:file_hash(p) for p in (statefile,d/'feedback.json')}
+                    wave_questions={f.name:file_hash(f) for f in qdir.iterdir() if f.is_file()}
+                    results=run_jobs(jobs)
+                    check()
+                    if workspace()!=revision:
+                        state['status']='PROTECTION_VIOLATION'; dump(statefile,state); raise Stop('Review wave modified the reviewed workspace')
+                    if {p.name:file_hash(p) for p in (statefile,d/'feedback.json')}!=wave_checkpoint:
+                        state['status']='PROTECTION_VIOLATION'; dump(statefile,state); raise Stop('Review wave modified workflow checkpoint/feedback')
+                    if {f.name:file_hash(f) for f in qdir.iterdir() if f.is_file()}!=wave_questions:
+                        state['status']='PROTECTION_VIOLATION'; dump(statefile,state); raise Stop('Review wave modified human decisions')
+                    for role in REVIEWERS:
+                        res=results.get(role); parallel_attempted.add(role)
+                        if not res or res[0]!='ok': continue
+                        try: r=finish_agent(role,res[1],res[2],res[3],agent_log(role,i))
+                        except Stop: continue
+                        if r['verdict'] in HUMAN_VERDICTS: continue
+                        prefetched[role]=r
+                for role in REVIEWERS:
+                    review_prompt=review_prompts[role] if role in review_prompts else review_prompt_for(role)
                     original_prompt=review_prompt; verdict_failures=[]
-                    for report_attempt in (1,2):
-                        try: r=agent(role,review_prompt,i,report_attempt=report_attempt,review_revision=revision,verdict_failures=verdict_failures)
-                        finally:
-                            if workspace()!=revision:
-                                state['status']='PROTECTION_VIOLATION'; dump(statefile,state); raise Stop(f'{role} modified the reviewed workspace')
+                    start=1 if role in prefetched else (2 if role in parallel_attempted else 1)
+                    for report_attempt in range(start,3):
+                        if report_attempt==start and role in prefetched:
+                            r=prefetched.pop(role)
+                        else:
+                            try: r=agent(role,review_prompt,i,report_attempt=report_attempt,review_revision=revision,verdict_failures=verdict_failures)
+                            finally:
+                                if workspace()!=revision:
+                                    state['status']='PROTECTION_VIOLATION'; dump(statefile,state); raise Stop(f'{role} modified the reviewed workspace')
                         if r['verdict']=='SPEC_BLOCKED': dump(d/'feedback.json',reports+[{'role':role,**r}]); raise Blocked(r['summary'])
                         try:
                             if steps and r['verdict']=='REQUEST_CHANGES':

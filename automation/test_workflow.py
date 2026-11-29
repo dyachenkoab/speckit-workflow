@@ -7,7 +7,7 @@ sys.dont_write_bytecode=True
 spec=importlib.util.spec_from_file_location('flow',HERE/'implement.py'); flow=importlib.util.module_from_spec(spec); spec.loader.exec_module(flow)
 
 FAKE='''#!/usr/bin/env python3
-import sys,json,os,pathlib
+import sys,json,os,pathlib,time
 args=sys.argv[1:]; root=pathlib.Path.cwd(); scenario=os.environ.get('SCENARIO','normal')
 if args==['--version']: print(os.environ.get('FAKE_VERSION','1.2.3')); sys.exit(0)
 if args==['run','--help']:
@@ -230,6 +230,20 @@ if scenario in ('batch-unchecked','batch-outside','batch-early','batch-revalidat
  else:
   bad=scenario=='batch-escape'
   emit({'verdict':'REQUEST_CHANGES' if bad else 'APPROVED','summary':'Batch review','findings':['T001 needs work'] if bad else []})
+if scenario in ('parallel-review','parallel-review-fallback','parallel-review-modify'):
+ run=next((root/'.workflow').glob('*/state.json')).parent
+ if role=='implementer':
+  (root/'app.py').write_text('ready')
+  t=feature/'tasks.md'; t.write_text(t.read_text().replace('[ ]','[X]'))
+  emit({'verdict':'IMPLEMENTED','summary':'T001 done','findings':[]})
+ (run/f'parallel-{role}').write_text('1')
+ deadline=time.time()+8
+ while len(list(run.glob('parallel-*')))<3 and time.time()<deadline: time.sleep(0.05)
+ if len(list(run.glob('parallel-*')))<3: print('parallel barrier timeout'); sys.exit(1)
+ if scenario=='parallel-review-modify' and role=='code-reviewer': (root/'app.py').write_text('reviewer wrote')
+ if scenario=='parallel-review-fallback' and role=='code-reviewer' and not (run/'fallback-code').exists():
+  (run/'fallback-code').write_text('1'); print('not json'); sys.exit(0)
+ emit({'verdict':'APPROVED','summary':'Parallel review','findings':[]})
 if role=='implementer':
  p=root/'app.py'; old=p.read_text(); p.write_text('ready' if old=='draft' else 'draft')
  if scenario.startswith('implementer-missing-batch') or scenario in ('batch-missing','implementer-mutates-on-correction'): p.write_text('ready')
@@ -1145,6 +1159,31 @@ class Integration(unittest.TestCase):
         self.assertEqual(len(state['current_batch']['attempts']),2)
         self.assertIn('max_batch_attempts=2',state['last_error'])
         self.assertEqual(len(list((self.root/'.workflow'/id_).glob('*-implementer-*.command.json'))),2)
+
+    def test_reviewers_run_in_parallel(self):
+        self.config['reviewer_concurrency']=3;self.save_config();self.commit()
+        r=self.runflow(scenario='parallel-review')
+        self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+        id_,state=self.result();self.assertEqual(state['status'],'SUCCESS')
+        run=self.root/'.workflow'/id_
+        self.assertEqual(len(list(run.glob('parallel-*'))),3)
+        for role in flow.REVIEWERS:
+            self.assertEqual(json.loads((run/f'001-{role}-e001-h001.json').read_text())['verdict'],'APPROVED')
+
+    def test_parallel_review_falls_back_for_invalid_report(self):
+        self.config['reviewer_concurrency']=3;self.save_config();self.commit()
+        r=self.runflow(scenario='parallel-review-fallback')
+        self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+        id_,state=self.result();self.assertEqual(state['status'],'SUCCESS')
+        run=self.root/'.workflow'/id_
+        self.assertTrue((run/'fallback-code').is_file())
+        self.assertTrue((run/'001-code-reviewer-e001-h001-r002.command.json').is_file())
+
+    def test_parallel_review_detects_workspace_change(self):
+        self.config['reviewer_concurrency']=3;self.save_config();self.commit()
+        r=self.runflow(scenario='parallel-review-modify')
+        self.assertEqual(r.returncode,2,r.stdout+r.stderr)
+        self.assertEqual(self.result()[1]['status'],'PROTECTION_VIOLATION')
 
     def rehash_checkpoint(self):
         r=self.runflow('--max-iterations','1');self.assertEqual(r.returncode,1,r.stdout+r.stderr)

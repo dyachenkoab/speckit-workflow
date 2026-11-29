@@ -11,6 +11,7 @@
   "max_iterations": 12,
   "stagnation_limit": 3,
   "max_batch_attempts": 4,
+  "reviewer_concurrency": 1,
   "allow_template_fallback": false,
   "standalone_if_supported": false,
   "protected_paths": [
