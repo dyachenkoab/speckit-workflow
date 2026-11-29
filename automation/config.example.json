@@ -1,0 +1,32 @@
+{
+  "opencode": "opencode",
+  "models": {
+    "implementer": "",
+    "code-reviewer": "",
+    "security-reviewer": "",
+    "qa-reviewer": ""
+  },
+  "gate_commands": [],
+  "timeout_seconds": 1800,
+  "max_iterations": 12,
+  "stagnation_limit": 3,
+  "max_batch_attempts": 4,
+  "allow_template_fallback": false,
+  "standalone_if_supported": false,
+  "protected_paths": [
+    "docs/architecture"
+  ],
+  "extra_document_roots": [],
+  "allow_shell_execution": false,
+  "provider_retry_limit": 2,
+  "commit_batches": false,
+  "opencode_debug_flags": true,
+  "human_in_the_loop": {
+    "mode": "interactive",
+    "max_questions_per_run": 30,
+    "require_approval_for": [
+      "install new dependencies",
+      "run local test database migration"
+    ]
+  }
+}
