@@ -9,6 +9,18 @@ sys.path.insert(0,str(SETUP.parent/'automation'))
 import implement as workflow
 
 class PromptContractTest(unittest.TestCase):
+    def test_only_implementer_gets_stdout_three_way_comparison(self):
+        for major in (1,2):
+            with self.subTest(major=major):
+                header,body=installer.agent_text('implementer',major).split('\n---\n',1)
+                rule='"git merge-file -p --zdiff3 -- *"'
+                self.assertIn(rule+(': allow' if major==1 else '\n    effect: allow'),header)
+                self.assertGreater(header.index(rule),header.index('"git merge*"'))
+                self.assertIn('git merge-file -p --zdiff3 --',body)
+                self.assertIn('не дублируй',body)
+                for role in workflow.REVIEWERS:
+                    self.assertNotIn(rule,installer.agent_text(role,major))
+
     def test_batch_and_evidence_contract_is_shared_with_runner(self):
         contract=workflow.IMPLEMENTATION_CONTRACT
         for major in (1,2):
@@ -93,13 +105,10 @@ class PromptContractTest(unittest.TestCase):
                     text=installer.agent_text(role,major)
                     body=text.split('\n---\n',1)[1]
                     self.assertIn('feature целиком',body)
+                    self.assertNotIn('/usr/lib/rust-1.92/bin',body)
                     if role=='implementer':
-                        self.assertIn('/usr/lib/rust-1.92/bin',body)
-                        self.assertIn('PATH=/usr/lib/rust-1.92/bin:$PATH',body)
                         self.assertIn('Работай батчами',body)
                         self.assertIn('CONTINUE',body)
-                    else:
-                        self.assertNotIn('/usr/lib/rust-1.92/bin',body)
                     self.assertIn('.workflow/<RUN_ID>/feedback.json',body)
                     self.assertEqual(body.count(installer.HITL_MARKER),1)
                     normal='IMPLEMENTED' if role=='implementer' else 'APPROVED'
@@ -177,12 +186,16 @@ class InstallerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)/'project'; root.mkdir(); (root/'.specify').mkdir()
             subprocess.run(['git','init','-q',str(root)],check=True)
-            binary=Path(tmp)/'fake-opencode'; binary.write_text('#!/bin/sh\necho 1.2.3\n'); binary.chmod(0o700)
+            binary=Path(tmp)/'fake-opencode'; binary.write_text('#!/bin/sh\necho opencode v2.5.1\n'); binary.chmod(0o700)
             command=[sys.executable,str(SETUP),'--project',str(root),'--opencode',str(binary)]
             def run(*args): return subprocess.run(command+list(args),capture_output=True,text=True,timeout=15)
             result=run(); self.assertEqual(result.returncode,0,result.stderr)
             config=root/'automation/speckit/config.json'; original=json.loads(config.read_text()); original['max_iterations']=99; config.write_text(json.dumps(original))
+            self.assertIsNone(original['feature_review_base'])
+            self.assertIsNone(original['implementer_timeout_seconds'])
+            self.assertEqual(subprocess.run(['git','check-ignore','-q','automation/speckit/handoff.json'],cwd=root).returncode,0)
             agent=root/'.opencode/agents/sdd-implementer.md'; agent.write_text(agent.read_text()+'\nMy custom instructions\n'); exact=agent.read_bytes()
+            self.assertIn(b'\npermissions:\n',exact)
             script=root/'automation/speckit/implement.py'; script.write_text('old code')
             self.assertNotEqual(run().returncode,0)
             result=run('--upgrade'); self.assertEqual(result.returncode,0,result.stdout+result.stderr)

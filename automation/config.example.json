@@ -8,6 +8,8 @@
   },
   "gate_commands": [],
   "timeout_seconds": 1800,
+  "implementer_timeout_seconds": null,
+  "feature_review_base": null,
   "max_iterations": 12,
   "stagnation_limit": 3,
   "max_batch_attempts": 4,
