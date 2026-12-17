@@ -43,7 +43,7 @@ python3 /path/to/speckit-workflow-v3/setup.py --project .
 .opencode/agents/sdd-implementer.md
 .opencode/agents/sdd-code-reviewer.md
 .opencode/agents/sdd-security-reviewer.md
-.opencode/agents/sdd-qa-reviewer.md
+.opencode/agents/sdd-spec-reviewer.md
 automation/speckit/implement.py
 automation/speckit/verify.py
 automation/speckit/config.json
@@ -81,7 +81,7 @@ Rust:
 
 Зависимости установи до запуска (по lockfile), убедись в наличии доступов к тестовым сервисам, не к production. Gate команды должны быть неинтерактивными и не менять tracked/unignored файлы. Для build outputs, test caches, coverage используй корректный .gitignore, не игнорируй исходники или acceptance tests. Установленный `verify.py` запускает все проверки и агрегирует ненулевые коды. Настрой неизменяемые внешние acceptance tests в изолированном окружении, если требуется более сильная гарантия. Пути проверок и тестов, которые разработчику нельзя изменять, добавь в `protected_paths` (например `tests/acceptance`, `package.json`, `pyproject.toml`, `Makefile` — только если их изменения действительно не предусмотрены утверждённым планом).
 
-Модели: `opencode models`, затем реальные `provider/model` в ключах `models.implementer`, `models.code-reviewer`, `models.security-reviewer`, `models.qa-reviewer`. Пустая строка — модель по умолчанию OpenCode. Желательно разные семейства моделей для разработчика и ревьюера. Не хранить API ключи в config.json.
+Модели: `opencode models`, затем реальные `provider/model` в ключах `models.implementer`, `models.code-reviewer`, `models.security-reviewer`, `models.spec-reviewer`. Пустая строка — модель по умолчанию OpenCode. Желательно разные семейства моделей для разработчика и ревьюера. Не хранить API ключи в config.json.
 
 Пример распределения ролей, если эти модели есть в твоём каталоге (фрагмент `config.json`):
 
@@ -91,7 +91,7 @@ Rust:
     "implementer": "openai/gpt-6.3-astra",
     "code-reviewer": "ai-hub/DeepSeek-v4.1-Flash-1017",
     "security-reviewer": "openai/gpt-6.3-astra",
-    "qa-reviewer": "ai-hub/GLM-5.3"
+    "spec-reviewer": "ai-hub/GLM-5.3"
   },
   "timeout_seconds": 3600,
   "implementer_timeout_seconds": 7200
@@ -204,7 +204,7 @@ Runner проверяет покрытие в preflight, записывает п
   "feature": "specs/001-example",
   "head": "0123456789abcdef0123456789abcdef01234567",
   "open_findings": [
-    {"role": "qa-reviewer", "id": "QA-1", "text": "Нет проверки восстановления после сбоя", "batch": "B002"}
+    {"role": "spec-reviewer", "id": "SPEC-1", "text": "Нет проверки восстановления после сбоя", "batch": "B002"}
   ]
 }
 ```
@@ -228,12 +228,18 @@ python3 automation/speckit/implement.py --feature specs/001-example --max-iterat
 1. Официальная команда в native mode или её локальное тело в fallback применяется впервые и при наличии открытых задач. Если задачи закрыты, но предыдущий gate/review не прошёл, Developer получает обычную команду исправления с feedback и проверяет также [X] задачи.
 2. Оркестратор проверяет документы, HEAD, index и ветку. Замечания разработчика также учитываются; результат CONTINUE не завершает цикл успешно.
 3. Запускаются реальные Quality Gate команды; снимок tracked/unignored файлов не должен измениться.
-4. Независимые code/security/QA reviewers читают код, diff и результаты gate. К каждому запускается своя сессия. Они не пишут файлы; при изменении снимка оркестратор останавливается.
+4. Независимые `code-reviewer`, `security-reviewer` и `spec-reviewer` читают код, diff и результаты gate. Для каждого запускается своя сессия. Они не пишут файлы; при изменении снимка оркестратор останавливается.
 5. Батч принимается только при всех его задачах [X], gate exit=0, APPROVED трёх ревьюеров одного снимка и отсутствии блокирующих замечаний. Собственный будущий долг можно явно отложить по правилам ниже, не закрывая его. Пока батч не принят, следующий запрещён. Успех всей feature дополнительно требует закрытия всех задач и всего долга, IMPLEMENTED без outstanding findings и итогового ревью всей feature. Иначе цикл передаёт feedback следующей попытке. SPEC_BLOCKED останавливает сразу.
 
 При `commit_batches: true` runner после принятия батча сам создаёт один локальный коммит из проверенного снимка. Implementer возвращает `commit.subject` (что изменено, одна строка 8–72 символа) и `commit.body` (зачем, границы проверки, что осталось); runner добавляет ID батча в заголовок. Сообщение обязательно: нет или неверный формат — одна попытка `Report correction`, затем остановка без коммита. Коммит создаётся только из путей проверенного снимка (не `git add -A`), сверяется дерево во временном индексе, выполняются обычные Git-hooks и подпись. Ошибка Git останавливает run; принятый батч без коммита завершается при `--resume` ровно один раз. Ожидаемые HEAD/index обновляются отдельно от отпечатка окружения, поэтому собственный коммит не требует повторной приёмки и не сдвигает базу итогового ревью. `push`, `merge`, `deploy` и PR остаются ручными.
 
 Правила батча заданы в `IMPLEMENTATION_CONTRACT` и `REVIEW_CONTRACT` (`automation/implement.py`): установщик включает соответствующий контракт в новых агентов, а runner передаёт его при каждом вызове соответствующей роли в рабочем цикле, включая native/template, resume и ответы HITL. `--upgrade` по умолчанию сохраняет существующие профили и официальную команду Spec Kit. Известная конфликтующая инструкция ревьюера «поля только verdict, summary, findings» блокирует preflight до вызова моделей и Gate; для её удаления см. миграцию ниже. «Done When: все задачи завершены» относится к IMPLEMENTED, а не запрещает CONTINUE.
+
+### Проверка соответствия спецификации
+
+`spec-reviewer` идёт от утверждённых требований к поведению системы: `constitution` → `contracts` → `spec.md` → `plan.md` → `tasks.md`. Для каждого применимого требования он указывает в `summary` задачу, реализацию, тест и наблюдаемый результат. Проверяет и задачи `[X]`, включая негативные сценарии, пропуски тестов и достоверность проверок.
+
+При `scope=batch` проверяются текущий шаг и затронутые контракты. При `scope=feature` проверяются все FR и SC, даже если их забыли включить в задачи. Расхождение с явным требованием, лишнее поведение за пределами согласованного объёма или существенный пробел проверки — `REQUEST_CHANGES`. Если документы допускают два разных поведения и требуется решение человека — `SPEC_BLOCKED`.
 
 ### Машинная приёмка батчей
 
@@ -247,13 +253,13 @@ python3 automation/speckit/implement.py --feature specs/001-example --max-iterat
 
 Если `tasks` и `criteria` ещё не зафиксированы, а объект `batch` отсутствует или невалиден, runner один раз переспрашивает исполнителя: тот же снимок, обычный промпт без native-команды, диагностика с изменёнными чекбоксами относительно checkpoint и отклонённый отчёт как данные. Runner не выводит состав батча из правок сам: это единственная программная защита от молчаливого расширения scope. В ходе такой коррекции менять код, тесты или `tasks.md` нельзя — изменившийся снимок даёт `PROTECTION_VIOLATION`. Вторая ошибка объявления останавливает run прежним сообщением, третьей попытки нет. Лог коррекции получает суффикс `-r002`.
 
-Reviewer возвращает тот же `batch` строкой, `finding_ids` (по одному устойчивому ID на строку `findings` в том же порядке) и `resolved_findings` (ID явно закрытых собственных замечаний). Для REQUEST_CHANGES `findings` и `finding_ids` непусты; для APPROVED оба пусты. ID — 1–128 ASCII букв/цифр и `. _ : -` без пробелов, первый символ буква/цифра. ID уникальны внутри списка и принадлежат роли. В reviewer-контексте `role` — текущая роль, `own_open_findings` — её долг, `other_findings` — чужой долг только для чтения, `new_finding_prefix` — CR-/SEC-/QA-. Только собственный существующий ID можно закрыть, повторить или отложить; новый ID обязан иметь префикс роли. Новые LEGACY-n создавать нельзя. Старые собственные открытые ID сохраняются без переименования; одинаковый исторический ID у разных ролей — разные записи, они автоматически не объединяются. Незакрытый дефект сохраняет ID, а не создаётся заново. Пример после исправления собственного CR-R1:
+Reviewer возвращает тот же `batch` строкой, `finding_ids` (по одному устойчивому ID на строку `findings` в том же порядке) и `resolved_findings` (ID явно закрытых собственных замечаний). Для REQUEST_CHANGES `findings` и `finding_ids` непусты; для APPROVED оба пусты. ID — 1–128 ASCII букв/цифр и `. _ : -` без пробелов, первый символ буква/цифра. ID уникальны внутри списка и принадлежат роли. В reviewer-контексте `role` — текущая роль, `own_open_findings` — её долг, `other_findings` — чужой долг только для чтения, `new_finding_prefix` — CR-/SEC-/SPEC-. Только собственный существующий ID можно закрыть, повторить или отложить; новый ID обязан иметь префикс роли. Новые QA- и LEGACY-n создавать нельзя. Старые собственные открытые ID сохраняются без переименования; одинаковый исторический ID у разных ролей — разные записи, они автоматически не объединяются. Незакрытый дефект сохраняет ID, а не создаётся заново. Пример после исправления собственного CR-R1:
 
 ```json
 {"verdict":"APPROVED","summary":"B001: CR-R1 исправлен, критерий подтверждён исходниками и gate; границы проверки указаны","findings":[],"batch":"B001","finding_ids":[],"resolved_findings":["CR-R1"],"deferred_findings":[]}
 ```
 
-Для SPEC_BLOCKED и HITL дополнительные машинные поля не обязательны; существующие паузы, permissions, статусы и коды выхода сохранены. Smoke проверяет связность и машинный формат отчёта, не приёмку работы: синтетический `CONTINUE` у исполнителя, `APPROVED` у трёх ревьюеров и отдельный синтетический `REQUEST_CHANGES` у QA.
+Для SPEC_BLOCKED и HITL дополнительные машинные поля не обязательны; существующие паузы, permissions, статусы и коды выхода сохранены. Smoke проверяет связность и машинный формат отчёта, не приёмку работы: синтетический `CONTINUE` у исполнителя, `APPROVED` у трёх ревьюеров и отдельный синтетический `REQUEST_CHANGES` у `spec-reviewer`.
 
 В `state.json` сохраняются `batches`, `current_batch` и `open_findings`. У батча есть tasks/criteria, исходные чекбоксы, kind (`implementation`/`revalidation`), status (`working`/`needs_changes`/`accepted`), `attempts` с execution/iteration и `checks` с workspace-хешем, environment-хешем защищённого baseline, gate_exit, scope, `candidate_tree`, отчётом каждой роли, ошибками приёмки, временем окончания и результатом `commit` (`status`/`sha`/`subject`). `provider_retries` хранит повторы ошибок провайдера по роли и попытке. Незавершённый цикл остаётся в checks без выдуманного одобрения; валидные findings и отчёт роли сохраняются одним обновлением state сразу после валидации, даже если следующий reviewer упал. `protocol_attempts` хранит результат проверки отчёта по каждой роли (valid/rejected и причину). `attempts` считает входы в цикл батча, включая повторный вход после provider/HITL resume; несколько ответов HITL, повтор провайдера или исправление отчёта внутри одного входа не увеличивают его. В консоли при приёмке: `B001 accepted; tasks=...; attempts=...; iteration=...; workspace=...; commit=committed`. Глобальный статус NEEDS_CHANGES/ITERATION_LIMIT не отменяет уже принятого промежуточного батча — смотри batches.
 
@@ -326,7 +332,7 @@ python3 -B automation/speckit/implement.py \
   --feature specs/001-example --resume RUN_ID --max-iterations 24
 ```
 
-Разрешён только точный список: `automation/speckit/{config.json,config.example.json,implement.py,verify.py,test_workflow.py}` и четыре `.opencode/agents/sdd-{implementer,code-reviewer,security-reviewer,qa-reviewer}.md`. Поддерживается обновление/добавление этих файлов, но не удаление. Spec/plan/tasks (кроме прежней нормализации чекбоксов), constitution, команды Spec Kit, прочие защищённые файлы и пути, HEAD/index/ветка не переутверждаются. Исключение — один локальный коммит, доказуемо содержащий принятый снимок: родитель совпадает с прежним HEAD, дерево коммита совпадает с текущим деревом без разрешённых workflow-файлов, незакоммиченных изменений кода нет. В этом случае `<HEAD>` и `<INDEX>` переутверждаются вместе с workflow; любой другой сдвиг HEAD, staged-изменения или коммит с непринятым кодом отклоняются. При смеси разрешённых и запрещённых изменений операция отказывает целиком; изменение config не позволяет убрать уже защищённый файл из baseline. Symlink, ошибка preflight и занятый lock также не допускают записи нового baseline.
+Разрешён только точный список: `automation/speckit/{config.json,config.example.json,implement.py,verify.py,test_workflow.py}` и четыре `.opencode/agents/sdd-{implementer,code-reviewer,security-reviewer,spec-reviewer}.md`. Поддерживается обновление/добавление этих файлов, но не удаление. Spec/plan/tasks (кроме прежней нормализации чекбоксов), constitution, команды Spec Kit, прочие защищённые файлы и пути, HEAD/index/ветка не переутверждаются. Исключение — один локальный коммит, доказуемо содержащий принятый снимок: родитель совпадает с прежним HEAD, дерево коммита совпадает с текущим деревом без разрешённых workflow-файлов, незакоммиченных изменений кода нет. В этом случае `<HEAD>` и `<INDEX>` переутверждаются вместе с workflow; любой другой сдвиг HEAD, staged-изменения или коммит с непринятым кодом отклоняются. При смеси разрешённых и запрещённых изменений операция отказывает целиком; изменение config не позволяет убрать уже защищённый файл из baseline. Symlink, ошибка preflight и занятый lock также не допускают записи нового baseline.
 
 Ключ требует `--resume`, несовместим с doctor/smoke/answer/list/max-iterations. Он не возобновляет SUCCESS/SPEC_BLOCKED/PROTECTION_VIOLATION. Неотвеченный HITL-вопрос по-прежнему блокирует rehash. Если пауза уже отвечена, статус WAITING_FOR_HUMAN не мешает: ответы остаются привязаны к своим вопросам, а оператор подтверждает, что изменения config/prompts не меняют содержание согласованного действия. `--resume` затем разрешает паузу и продолжает в новом окружении. При остановленном процессе статус RUNNING сам по себе не мешает операции: владение checkout проверяет lock, а оставшиеся detached-процессы нужно проверить вручную.
 
@@ -384,6 +390,12 @@ diff -u automation/speckit/config.example.json automation/speckit/config.json
 
 Старое значение `standalone_if_supported: true` автоматически не изменится. Рекомендуем `false` для первоначальной диагностики. Не переинициализируй Spec Kit. После обновления проверь частичные изменения и выбери: ограниченный `--resume RUN_ID --rehash-configs` при изменениях только разрешённых файлов либо новый запуск из утверждённого чистого состояния. Если изменились документы или HEAD/index не соответствует одному коммиту принятого снимка, нужен новый run. Не обходи защиту редактированием state.json. Rollback — вернуть конкретные заменённые файлы из резервной копии или Git, не уничтожая пользовательские правки.
 
+### Переход с `qa-reviewer`
+
+`--upgrade` создаёт `sdd-spec-reviewer.md`, если профиля ещё нет. Старый `sdd-qa-reviewer.md` сохраняется, но runner его больше не вызывает. Если в нём были проектные инструкции, сверь их и перенеси нужные в новый профиль. При продолжении старого run не удаляй защищённый профиль QA.
+
+`models.spec-reviewer` имеет приоритет, даже если явно задана пустая строка. Если ключа нет, runner использует `models.qa-reviewer`. В `--resume` и `handoff.json` незакрытые замечания QA переходят к `spec-reviewer` с исходными ID. Не переименовывай их: например, `QA-42` закрывается через `resolved_findings: ["QA-42"]`. Старые отчёты сохраняют авторов. После обновления остановленного run выполни `--resume RUN_ID --rehash-configs` перед продолжением.
+
 ## 11. LiteLLM и встроенный smoke-test
 
 Пользователь подтвердил успешный короткий запрос к `litellm/External-deepseek-v4-pro-latest` через `sdd-implementer`. Это не доказывает доступность других моделей, длинных запросов или tool calls. На первом этапе рекомендуем явно установить эту модель всем ролям (фрагмент config.json):
@@ -393,7 +405,7 @@ diff -u automation/speckit/config.example.json automation/speckit/config.json
   "implementer": "litellm/External-deepseek-v4-pro-latest",
   "code-reviewer": "litellm/External-deepseek-v4-pro-latest",
   "security-reviewer": "litellm/External-deepseek-v4-pro-latest",
-  "qa-reviewer": "litellm/External-deepseek-v4-pro-latest"
+  "spec-reviewer": "litellm/External-deepseek-v4-pro-latest"
 },
 "standalone_if_supported": false,
 "opencode_debug_flags": true
@@ -408,7 +420,7 @@ python3 automation/speckit/implement.py --feature "$F" --smoke
 python3 automation/speckit/implement.py --feature "$F" --smoke --debug
 ```
 
-Smoke использует базовые CLI-флаги, роль, модель, CWD, переменные выбора спецификации и валидатор реального запуска. Ревьюер возвращает `APPROVED` для тестового `B001`, включая `batch`, `finding_ids` и `resolved_findings`. Дополнительный вызов QA проверяет `REQUEST_CHANGES`: одно синтетическое замечание, новый ID с префиксом `QA-` и пустой `resolved_findings`. Лог этого вызова — `qa-reviewer-request-changes.stdout` в `.workflow/smoke/<ID>/`. При ошибке формата выясни, соблюдает ли модель QA схему, прежде чем возобновлять дорогой рабочий прогон. Проверка не запускает Quality Gate, не обновляет реестр реального запуска, не проверяет исполнение прав и не является вызовом speckit.implement или полноценным ревью. Выполнять только в изолированной среде. Проверяется неизменность workspace и защищённых файлов после каждого запроса. `--doctor` и `--smoke` взаимоисключающие. Smoke также требует успешного preflight. При `opencode_debug_flags: false` режим DEBUG не добавляет CLI-флаги диагностики, что помогает сравнить с ручным вызовом.
+Smoke использует базовые CLI-флаги, роль, модель, CWD, переменные выбора спецификации и валидатор реального запуска. Ревьюер возвращает `APPROVED` для тестового `B001`, включая `batch`, `finding_ids` и `resolved_findings`. Дополнительный вызов `spec-reviewer` проверяет `REQUEST_CHANGES`: одно синтетическое замечание, новый ID с префиксом `SPEC-` и пустой `resolved_findings`. Лог этого вызова — `spec-reviewer-request-changes.stdout` в `.workflow/smoke/<ID>/`. При ошибке формата выясни, соблюдает ли модель схему, прежде чем возобновлять дорогой рабочий прогон. Проверка не запускает Quality Gate, не обновляет реестр реального запуска, не проверяет исполнение прав и не является вызовом speckit.implement или полноценным ревью. Выполнять только в изолированной среде. Проверяется неизменность workspace и защищённых файлов после каждого запроса. `--doctor` и `--smoke` взаимоисключающие. Smoke также требует успешного preflight. При `opencode_debug_flags: false` режим DEBUG не добавляет CLI-флаги диагностики, что помогает сравнить с ручным вызовом.
 
 При terminal JSONL `type=error` с `error.type=provider.*` или числовым status 401,403,429,500,502,503,504 оркестратор распознаёт provider error. Временные ошибки (429/500/502/503/504 и `provider.transport`) повторяются тем же вызовом до `provider_retry_limit` раз с паузой; для implementer — только если в потоке не было событий инструментов. События retry отображаются, но не означают терминальный сбой. 401/403, timeout, повреждённый JSON или аварийный выход остаются ERROR/Stop без автоповтора. После исчерпания попыток — PROVIDER_ERROR с сохранённым checkpoint; resume продолжает с того же места. Модель автоматически не переключается. Если меняешь модель или config, сначала проверь их и выполни отдельный `--rehash-configs` либо создай новый run.
 
@@ -472,7 +484,7 @@ grep -RnE 'ECONNREFUSED|503|429|provider.transport|provider.internal' "$D"
 
 ## 13. Настройка промптов агентов
 
-Редактируй Markdown под YAML front matter в `.opencode/agents/sdd-implementer.md`, `sdd-code-reviewer.md`, `sdd-security-reviewer.md`, `sdd-qa-reviewer.md`. Общие правила храни в AGENTS.md и constitution. Динамический контекст (пути, feedback, diff) формирует implement.py. Оригинальный speckit.implement оставь без изменений. Автоматический загрузчик отдельных common.md, профильных файлов и review profiles ранее обсуждался, но здесь не реализован.
+Редактируй Markdown под YAML front matter в `.opencode/agents/sdd-implementer.md`, `sdd-code-reviewer.md`, `sdd-security-reviewer.md`, `sdd-spec-reviewer.md`. Общие правила храни в AGENTS.md и constitution. Динамический контекст (пути, feedback, diff) формирует implement.py. Оригинальный speckit.implement оставь без изменений. Автоматический загрузчик отдельных common.md, профильных файлов и review profiles ранее обсуждался, но здесь не реализован.
 
 Рекомендуемый формат — JSON последней строкой без Markdown fence:
 

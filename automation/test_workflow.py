@@ -19,11 +19,11 @@ if 'Connectivity test only' in args[-1]:
  report={'verdict':'IMPLEMENTED' if role=='implementer' else 'APPROVED','summary':'Connectivity test only','findings':[]}
  if role=='implementer' and ('Synthetic unfinished implementation' in args[-1] or scenario=='smoke-implementer-honest'):
   report.update(verdict='CONTINUE',findings=['The synthetic check has not run'])
- if role!='implementer' and not (scenario=='smoke-missing-schema' and role=='qa-reviewer'):
+ if role!='implementer' and not (scenario=='smoke-missing-schema' and role=='spec-reviewer'):
   report.update(batch='B001',finding_ids=[],resolved_findings=[])
- if 'Synthetic QA rejection' in args[-1]:
-  assert role=='qa-reviewer' and 'one finding' in args[-1]
-  report.update(verdict='REQUEST_CHANGES',findings=['The synthetic check failed'],finding_ids=['QA-SMOKE'])
+ if 'Synthetic spec rejection' in args[-1]:
+  assert role=='spec-reviewer' and 'one finding' in args[-1] and 'SPEC-' in args[-1]
+  report.update(verdict='REQUEST_CHANGES',findings=['The synthetic check failed'],finding_ids=['SPEC-SMOKE'])
   if scenario=='smoke-rejection-missing-schema':
    for field in ('batch','finding_ids','resolved_findings'): report.pop(field)
   if scenario=='smoke-rejection-foreign-batch': report['batch']='B999'
@@ -73,7 +73,7 @@ def emit(report,formatted=False):
    report['commit']={'subject':f'Change for {batch["id"]}','body':'Implements the declared batch; checks are green.'}
  else:
   report['batch']=batch['id'] if scenario!='batch-foreign' else 'B999'
-  prefix={'code-reviewer':'CR-','security-reviewer':'SEC-','qa-reviewer':'QA-'}[role]
+  prefix={'code-reviewer':'CR-','security-reviewer':'SEC-','spec-reviewer':'SPEC-'}[role]
   report['finding_ids']=[prefix+'F'+str(i+1) for i in range(len(report['findings']))]
   report['resolved_findings']=[f['id'] for f in state.get('open_findings',[]) if f['role']==role and f['id'] not in report['finding_ids']]
   report['deferred_findings']=[]
@@ -87,9 +87,9 @@ def emit(report,formatted=False):
    correction='Review protocol correction:' in args[-1]
    if scenario.startswith('protocol-defer') or scenario=='protocol-final':
     report['resolved_findings']=[]
-    if scenario!='protocol-final' and not (scenario=='protocol-defer-missing' and role=='qa-reviewer'):
+    if scenario!='protocol-final' and not (scenario=='protocol-defer-missing' and role=='spec-reviewer'):
      report['deferred_findings']=[{'id':f['id'],'tasks':['T002'],'reason':'Approved plan: T002 is a later independent task, no new reachable defect in T001'} for f in context['own_open_findings']]
-   elif role=='qa-reviewer':
+   elif role=='spec-reviewer':
     if scenario=='protocol-broken': print('not json');sys.exit(0)
     if scenario=='protocol-provider' and correction:
      print(json.dumps({'type':'error','error':{'type':'provider.internal','status':503}}));sys.exit(1)
@@ -100,13 +100,13 @@ def emit(report,formatted=False):
       print(json.dumps({'type':'text','sessionID':'test','part':{'text':json.dumps(question)}}));sys.exit(0)
     if scenario=='protocol-mutate' and correction:(root/'app.py').write_text('tampered during correction')
     if not correction or scenario=='protocol-repeat':report['resolved_findings']=['CR-F1']
-   if scenario=='protocol-missing-fields' and role=='qa-reviewer':
-    report.update(verdict='REQUEST_CHANGES',findings=['T001: concrete QA issue'])
+   if scenario=='protocol-missing-fields' and role=='spec-reviewer':
+    report.update(verdict='REQUEST_CHANGES',findings=['T001: concrete spec issue'])
     if not correction:
      for key in ('batch','finding_ids','resolved_findings'): report.pop(key)
     else:
      assert 'Missing reviewer fields: batch, finding_ids, resolved_findings' in args[-1]
-     report.update(finding_ids=['QA-001'],resolved_findings=[])
+     report.update(finding_ids=['SPEC-001'],resolved_findings=[])
  text=json.dumps(report)
  if formatted: text='Batch checked.\\n```json\\n'+json.dumps(report,indent=2)+'\\n```\\nNext steps are listed above.'
  print(json.dumps({'type':'text','sessionID':'test','part':{'text':text}}));sys.exit(0)
@@ -171,11 +171,11 @@ if scenario=='batch-rework':
   elif attempt==2:
    feedback=json.loads((run/'feedback.json').read_text())
    assert any(f.get('gate_exit')==1 for f in feedback)
-   assert all(f['verdict']=='REQUEST_CHANGES' for f in feedback if f.get('role') in ('code-reviewer','security-reviewer','qa-reviewer'))
+   assert all(f['verdict']=='REQUEST_CHANGES' for f in feedback if f.get('role') in ('code-reviewer','security-reviewer','spec-reviewer'))
    assert '[ ] T002' in text
   else:
    assert attempt==3 and '[ ] T002' in text
-   for reviewer in ('code-reviewer','security-reviewer','qa-reviewer'):
+   for reviewer in ('code-reviewer','security-reviewer','spec-reviewer'):
     assert json.loads((run/('002-'+reviewer+'-e001-h001.json')).read_text())['verdict']=='APPROVED'
    tasks.write_text(text.replace('[ ] T002','[X] T002'))
   (root/'app.py').write_text('draft' if attempt==1 else 'ready')
@@ -203,7 +203,7 @@ if scenario in ('batches','formatted-batches','batch-final-reject','batches-igno
    if not first:
     run=next((root/'.workflow').glob('*/state.json')).parent
     assert (run/'001-gate-e001.stdout').is_file()
-    for reviewer in ('code-reviewer','security-reviewer','qa-reviewer'):
+    for reviewer in ('code-reviewer','security-reviewer','spec-reviewer'):
      assert json.loads((run/('001-'+reviewer+'-e001-h001.json')).read_text())['verdict']=='APPROVED'
    tasks.write_text(text.replace('[ ] T001','[X] T001') if first else text.replace('[ ] T002','[X] T002'))
    (root/'app.py').write_text('ready')
@@ -215,7 +215,7 @@ if scenario in ('batches','formatted-batches','batch-final-reject','batches-igno
    report={'verdict':'CONTINUE' if first else 'IMPLEMENTED','summary':'T001: RED then GREEN; exit=0' if first else 'T002: checked; exit=0','findings':['T002: next batch'] if first else []}
   else:
    report={'verdict':'APPROVED','summary':'Completed batch checked; remaining task is not a defect','findings':[]}
-   if scenario=='batch-final-reject' and role=='qa-reviewer' and json.loads(next((root/'.workflow').glob('*/state.json')).read_text())['attempt']==2:
+   if scenario=='batch-final-reject' and role=='spec-reviewer' and json.loads(next((root/'.workflow').glob('*/state.json')).read_text())['attempt']==2:
     report={'verdict':'REQUEST_CHANGES','summary':'Missing mandatory final evidence','findings':['Final integration scenario is unverified'],
             'next_check':{'criterion':'Second check','probe':'verify correction','expected':'ready'}}
   emit(report,scenario=='formatted-batches')
@@ -314,7 +314,7 @@ class Unit(unittest.TestCase):
     def test_finding_ownership_and_schema(self):
         batch={'id':'B001'}
         original=[{'role':'code-reviewer','id':'C1','text':'code problem','batch':'B001'},
-                  {'role':'qa-reviewer','id':'Q1','text':'test problem','batch':'B001'}]
+                  {'role':'spec-reviewer','id':'Q1','text':'test problem','batch':'B001'}]
         valid={'batch':'B001','findings':[],'finding_ids':[],'resolved_findings':['C1']}
         for bad in ({**valid,'batch':'B002'},{**valid,'resolved_findings':['Q1']},
                     {**valid,'resolved_findings':['C1','C1']},{**valid,'finding_ids':None},
@@ -328,11 +328,11 @@ class Unit(unittest.TestCase):
         self.assertEqual(state['open_findings'],original[1:])
     def test_new_finding_ids_belong_to_the_reporting_role(self):
         batch={'id':'B001','tasks':['T001']}
-        for id_ in ('LEGACY-5','SEC-new','F1'):
+        for id_ in ('LEGACY-5','SEC-new','QA-new','F1'):
             state={'open_findings':[]}
             report={'batch':'B001','findings':['problem'],'finding_ids':[id_],'resolved_findings':[]}
             with self.subTest(id=id_),self.assertRaisesRegex(flow.Stop,'New finding ID'):
-                flow.review_findings(state,batch,'qa-reviewer',report)
+                flow.review_findings(state,batch,'spec-reviewer',report)
             self.assertEqual(state['open_findings'],[])
     def test_deferral_is_owned_atomic_and_bound_to_snapshot_and_environment(self):
         with tempfile.TemporaryDirectory() as d:
@@ -629,7 +629,7 @@ class Integration(unittest.TestCase):
         self.config['models']={'security-reviewer':'fixture/security-model'};self.save_config()
         r=self.runflow('--max-iterations','1',scenario='verdict-once');self.assertEqual(r.returncode,0,r.stdout+r.stderr)
         id_,state=self.result();run=self.root/'.workflow'/id_
-        for role,count in (('implementer',1),('code-reviewer',1),('security-reviewer',2),('qa-reviewer',1)):
+        for role,count in (('implementer',1),('code-reviewer',1),('security-reviewer',2),('spec-reviewer',1)):
             self.assertEqual(len(list(run.glob(f'*-{role}-*.command.json'))),count)
         self.assertEqual(len(list(run.glob('*-gate-*.stdout'))),1)
         first,retry=[json.loads((run/f'001-security-reviewer-e001-h001{suffix}.command.json').read_text()) for suffix in ('','-v002')]
@@ -647,7 +647,7 @@ class Integration(unittest.TestCase):
         check=state['current_batch']['checks'][-1]
         self.assertEqual(set(check['reports']),{'code-reviewer'});self.assertNotIn('commit',check)
         self.assertEqual(self.git('rev-parse','HEAD'),head);self.assertEqual(state['status'],'ERROR')
-        self.assertFalse(list(run.glob('*-qa-reviewer-*.stdout')))
+        self.assertFalse(list(run.glob('*-spec-reviewer-*.stdout')))
 
     def test_missing_verdict_retry_budget_survives_protocol_correction(self):
         r=self.runflow(scenario='verdict-correction');self.assertEqual(r.returncode,2,r.stdout+r.stderr)
@@ -944,20 +944,21 @@ class Integration(unittest.TestCase):
         id_,state=self.result()
         cmd=json.loads((self.root/'.workflow'/id_/'001-implementer-e001-h001.command.json').read_text())
         context=json.loads(cmd['argv'][-1].split('Batch protocol context: ')[-1].splitlines()[0])
-        self.assertEqual(context['open_findings'],[issue])
+        self.assertEqual(context['open_findings'],[{**issue,'role':'spec-reviewer'}])
         self.assertNotIn('feature_acceptance',state)
-        self.assertEqual(state['current_batch']['checks'][0]['reports']['qa-reviewer']['resolved_findings'],['QA-1'])
+        self.assertEqual(state['current_batch']['checks'][0]['reports']['spec-reviewer']['resolved_findings'],['QA-1'])
         self.assertFalse(state['open_findings'])
         r=self.runflow('--resume',id_,scenario='batch-early')
         self.assertEqual(r.returncode,0,r.stdout+r.stderr)
-        self.assertEqual(self.result()[1]['feature_acceptance']['reports']['qa-reviewer']['resolved_findings'],[])
+        self.assertEqual(self.result()[1]['feature_acceptance']['reports']['spec-reviewer']['resolved_findings'],[])
 
     def test_invalid_handoff_stops_before_creating_run(self):
         issue={'role':'qa-reviewer','id':'QA-1','text':'Missing proof','batch':'B001'}
         valid={'feature':'specs/001-example','head':self.git('rev-parse','HEAD').decode().strip(),'open_findings':[issue]}
         for change in ({'head':'0'*40},{'feature':'specs/other'},{'open_findings':[issue,issue]},
                        {'open_findings':[{**issue,'id':'bad id'}]},{'open_findings':[None]},
-                       {'open_findings':[{**issue,'role':'code-reviewer'}]}):
+                       {'open_findings':[{**issue,'role':'code-reviewer'}]},
+                       {'open_findings':[issue,{**issue,'role':'spec-reviewer'}]}):
             with self.subTest(change=change):
                 self.put('automation/speckit/handoff.json',json.dumps({**valid,**change}))
                 r=self.runflow()
@@ -972,49 +973,49 @@ class Integration(unittest.TestCase):
         state=self.result()[1];self.assertEqual(state['open_findings'],[])
         batch=state['batches'][0];self.assertEqual(batch['status'],'accepted');self.assertEqual(len(batch['checks']),2)
         for role in flow.REVIEWERS:
-            self.assertEqual(batch['checks'][-1]['reports'][role]['resolved_findings'],[{'code-reviewer':'CR-F1','security-reviewer':'SEC-F1','qa-reviewer':'QA-F1'}[role]])
-    def test_protocol_correction_only_reinvokes_qa_once(self):
+            self.assertEqual(batch['checks'][-1]['reports'][role]['resolved_findings'],[{'code-reviewer':'CR-F1','security-reviewer':'SEC-F1','spec-reviewer':'SPEC-F1'}[role]])
+    def test_protocol_correction_only_reinvokes_spec_once_with_legacy_model(self):
         self.config['models']={'qa-reviewer':'fixture/qa-model'};self.save_config();self.commit()
         r=self.runflow('--max-iterations','1',scenario='protocol-correct');self.assertEqual(r.returncode,1,r.stdout+r.stderr)
         id_,state=self.result();run=self.root/'.workflow'/id_
-        self.assertEqual(len(list(run.glob('*-qa-reviewer-*.command.json'))),2)
+        self.assertEqual(len(list(run.glob('*-spec-reviewer-*.command.json'))),2)
         self.assertEqual(len(list(run.glob('*-implementer-*.command.json'))),1)
         self.assertEqual(len(list(run.glob('*-gate-*.stdout'))),1)
-        commands=[json.loads(p.read_text()) for p in run.glob('*-qa-reviewer-*.command.json')]
+        commands=[json.loads(p.read_text()) for p in run.glob('*-spec-reviewer-*.command.json')]
         self.assertEqual([c['model'] for c in commands],['fixture/qa-model']*2)
-        self.assertTrue(all(c['argv'][c['argv'].index('--agent')+1]=='sdd-qa-reviewer' for c in commands))
-        attempts=state['current_batch']['checks'][-1]['protocol_attempts']['qa-reviewer']
+        self.assertTrue(all(c['argv'][c['argv'].index('--agent')+1]=='sdd-spec-reviewer' for c in commands))
+        attempts=state['current_batch']['checks'][-1]['protocol_attempts']['spec-reviewer']
         self.assertEqual([a['status'] for a in attempts],['rejected','valid'])
         self.assertIn('code-reviewer',attempts[0]['error'])
         self.assertEqual([f['role'] for f in state['open_findings']],list(flow.REVIEWERS))
-        self.assertEqual(state['open_findings'][-1]['id'],'QA-F1')
-    def test_second_invalid_protocol_report_stops_without_changing_qa_ledger(self):
+        self.assertEqual(state['open_findings'][-1]['id'],'SPEC-F1')
+    def test_second_invalid_protocol_report_stops_without_changing_spec_ledger(self):
         r=self.runflow(scenario='protocol-repeat');self.assertEqual(r.returncode,2,r.stdout+r.stderr)
         id_,state=self.result();run=self.root/'.workflow'/id_
-        self.assertEqual(len(list(run.glob('*-qa-reviewer-*.command.json'))),2)
-        self.assertFalse(any(f['role']=='qa-reviewer' for f in state['open_findings']))
+        self.assertEqual(len(list(run.glob('*-spec-reviewer-*.command.json'))),2)
+        self.assertFalse(any(f['role']=='spec-reviewer' for f in state['open_findings']))
         self.assertIn('Unknown resolved finding',state['last_error'])
         self.assertIn('CR-F1',state['last_error'])
     def test_protocol_correction_cannot_modify_the_snapshot(self):
         r=self.runflow(scenario='protocol-mutate');self.assertEqual(r.returncode,2,r.stdout+r.stderr)
         state=self.result()[1];self.assertEqual(state['status'],'PROTECTION_VIOLATION')
-        self.assertFalse(any(f['role']=='qa-reviewer' for f in state['open_findings']))
+        self.assertFalse(any(f['role']=='spec-reviewer' for f in state['open_findings']))
     def test_protocol_correction_keeps_provider_and_jsonl_failures_distinct(self):
         r=self.runflow(scenario='protocol-provider');self.assertEqual(r.returncode,4,r.stdout+r.stderr)
         id_,state=self.result();run=self.root/'.workflow'/id_
-        self.assertEqual(len(list(run.glob('*-qa-reviewer-*.command.json'))),2)
+        self.assertEqual(len(list(run.glob('*-spec-reviewer-*.command.json'))),2)
         self.assertEqual(state['status'],'PROVIDER_ERROR')
     def test_broken_jsonl_does_not_trigger_protocol_correction(self):
         r=self.runflow(scenario='protocol-broken');self.assertEqual(r.returncode,2,r.stdout+r.stderr)
         id_,state=self.result();run=self.root/'.workflow'/id_
-        self.assertEqual(len(list(run.glob('*-qa-reviewer-*.command.json'))),1)
+        self.assertEqual(len(list(run.glob('*-spec-reviewer-*.command.json'))),1)
         self.assertEqual(state['last_error'],'Malformed CLI JSONL; inspect raw log')
     def test_protocol_correction_uses_separate_hitl_log_names(self):
         r=self.runflow('--max-iterations','1','--non-interactive',scenario='protocol-hitl');self.assertEqual(r.returncode,5,r.stdout+r.stderr)
         id_,state=self.result();run=self.root/'.workflow'/id_
         self.assertEqual(state['status'],'WAITING_FOR_HUMAN')
-        self.assertTrue((run/'001-qa-reviewer-e001-h001-r002.command.json').is_file())
-        self.assertTrue((run/'001-qa-reviewer-e001-h001.json').is_file())
+        self.assertTrue((run/'001-spec-reviewer-e001-h001-r002.command.json').is_file())
+        self.assertTrue((run/'001-spec-reviewer-e001-h001.json').is_file())
         r=self.runflow('--resume',id_,'--answer','Q001',input_text='local\n');self.assertEqual(r.returncode,0,r.stdout+r.stderr)
         r=self.runflow('--resume',id_,'--max-iterations','1',scenario='protocol-hitl');self.assertEqual(r.returncode,0,r.stdout+r.stderr)
         self.assertEqual(self.result()[1]['status'],'SUCCESS')
@@ -1024,7 +1025,7 @@ class Integration(unittest.TestCase):
         id_,state=self.result();run=self.root/'.workflow'/id_
         state['current_batch']=state['batches'][-1]
         if active:state['current_batch']['status']='needs_changes'
-        state['open_findings']=[{'role':role,'id':prefix+'debt','text':'Future T002 requirement','batch':'legacy'} for role,prefix in zip(flow.REVIEWERS,('CR-','SEC-','QA-'))]
+        state['open_findings']=[{'role':role,'id':prefix+'debt','text':'Future T002 requirement','batch':'legacy'} for role,prefix in flow.FINDING_PREFIXES.items()]
         flow.dump(run/'state.json',state)
         return id_,run,state
     def test_future_findings_can_be_deferred_without_being_closed(self):
@@ -1045,7 +1046,7 @@ class Integration(unittest.TestCase):
         id_,_,_=self.debt_checkpoint()
         r=self.runflow('--resume',id_,'--max-iterations','2',scenario='protocol-defer-missing');self.assertEqual(r.returncode,1,r.stdout+r.stderr)
         state=self.result()[1];self.assertEqual(state['current_batch']['status'],'needs_changes')
-        self.assertIn('qa-reviewer/QA-debt',state['current_batch']['checks'][-1]['errors'][-1])
+        self.assertIn('spec-reviewer/SPEC-debt',state['current_batch']['checks'][-1]['errors'][-1])
     def test_final_feature_review_never_ignores_open_future_debt(self):
         id_,_,_=self.debt_checkpoint(active=False)
         r=self.runflow('--resume',id_,'--max-iterations','2',scenario='protocol-final');self.assertEqual(r.returncode,1,r.stdout+r.stderr)
@@ -1103,7 +1104,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(state['batches'][0]['checks'][-1]['scope'],'batch')
         self.assertEqual(state['batches'][1]['status'],'needs_changes')
         self.assertEqual(state['batches'][1]['checks'][-1]['scope'],'feature')
-        self.assertEqual(state['open_findings'][0]['role'],'qa-reviewer')
+        self.assertEqual(state['open_findings'][0]['role'],'spec-reviewer')
         self.assertNotIn('feature_acceptance',state)
     def test_changed_accepted_snapshot_requires_revalidation_before_next_tasks(self):
         self.two_tasks()
@@ -1130,6 +1131,10 @@ class Integration(unittest.TestCase):
         id_,state=self.result();run=self.root/'.workflow'/id_
         for key in ('batches','current_batch','open_findings','feature_acceptance'):state.pop(key,None)
         flow.dump(run/'state.json',state)
+        feedback=json.loads((run/'feedback.json').read_text())
+        for report in feedback:
+            if report.get('role')=='spec-reviewer': report['role']='qa-reviewer'
+        flow.dump(run/'feedback.json',feedback)
         r=self.runflow('--resume',id_);self.assertEqual(r.returncode,0,r.stdout+r.stderr)
         state=self.result()[1];self.assertEqual(len(state['batches']),1)
         self.assertEqual(state['batches'][0]['kind'],'revalidation')
@@ -1192,12 +1197,15 @@ class Integration(unittest.TestCase):
     def test_empty_gate(self):
         self.config['gate_commands']=[];self.save_config();self.commit();r=self.runflow('--doctor');self.assertEqual(r.returncode,2,r.stdout+r.stderr)
     def test_smoke(self):
+        self.config['models']={'qa-reviewer':'fixture/old','spec-reviewer':'fixture/spec'};self.save_config()
         r=self.runflow('--smoke','--debug');self.assertEqual(r.returncode,0,r.stdout+r.stderr);self.assertIn('SMOKE PASS',r.stdout);self.assertEqual((self.root/'app.py').read_text(),'initial')
         self.assertTrue(list((self.root/'.workflow/debug').glob('*/events.log')))
-        self.assertIn('SMOKE qa-reviewer-request-changes: PASS',r.stdout)
-        self.assertEqual(len(list((self.root/'.workflow/smoke').glob('*/qa-reviewer-request-changes.stdout'))),1)
+        self.assertIn('SMOKE spec-reviewer-request-changes: PASS',r.stdout)
+        self.assertIn('SMOKE spec-reviewer model=fixture/spec',r.stdout)
+        self.assertNotIn('SMOKE qa-reviewer',r.stdout)
+        self.assertEqual(len(list((self.root/'.workflow/smoke').glob('*/spec-reviewer-request-changes.stdout'))),1)
         self.assertFalse(list((self.root/'.workflow').glob('*/state.json')))
-    def test_smoke_rejects_invalid_qa_request_changes(self):
+    def test_smoke_rejects_invalid_spec_request_changes(self):
         for scenario,error in (
             ('smoke-rejection-missing-schema','Missing reviewer fields: batch, finding_ids, resolved_findings'),
             ('smoke-rejection-foreign-batch','Reviewer batch mismatch'),
@@ -1206,14 +1214,14 @@ class Integration(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 r=self.runflow('--smoke',scenario=scenario)
                 self.assertEqual(r.returncode,2,r.stdout+r.stderr)
-                self.assertIn('Smoke qa-reviewer-request-changes: '+error,r.stderr)
+                self.assertIn('Smoke spec-reviewer-request-changes: '+error,r.stderr)
                 self.assertNotIn('SMOKE PASS',r.stdout)
         self.assertFalse(list((self.root/'.workflow').glob('*/state.json')))
     def test_smoke_implementer_does_not_require_claiming_completed_work(self):
         r=self.runflow('--smoke',scenario='smoke-implementer-honest')
         self.assertEqual(r.returncode,0,r.stdout+r.stderr)
         self.assertIn('SMOKE implementer: PASS',r.stdout)
-        self.assertIn('SMOKE qa-reviewer-request-changes: PASS',r.stdout)
+        self.assertIn('SMOKE spec-reviewer-request-changes: PASS',r.stdout)
         command,=list((self.root/'.workflow/smoke').glob('*/implementer.command.json'))
         prompt=json.loads(command.read_text())['argv'][-1]
         self.assertIn('Synthetic unfinished implementation',prompt)
@@ -1221,14 +1229,14 @@ class Integration(unittest.TestCase):
     def test_smoke_rejects_legacy_reviewer_response(self):
         r=self.runflow('--smoke',scenario='smoke-missing-schema')
         self.assertEqual(r.returncode,2,r.stdout+r.stderr)
-        self.assertIn('qa-reviewer',r.stderr)
+        self.assertIn('spec-reviewer',r.stderr)
         self.assertIn('Missing reviewer fields: batch, finding_ids, resolved_findings',r.stderr)
         self.assertFalse(list((self.root/'.workflow').glob('*/state.json')))
     def test_legacy_reviewer_profile_stops_doctor_and_resume_before_agents(self):
         r=self.runflow('--max-iterations','1');self.assertEqual(r.returncode,1,r.stdout+r.stderr)
         id_,_=self.result();run=self.root/'.workflow'/id_
         saved={p.name:p.read_bytes() for p in run.iterdir() if p.is_file()}
-        name='.opencode/agents/sdd-qa-reviewer.md'
+        name='.opencode/agents/sdd-spec-reviewer.md'
         self.put(name,(self.root/name).read_text()+'Последняя строка — один JSON; поля только verdict, summary, findings, кроме question для HITL:\n')
         for args in (('--doctor',),('--resume',id_)):
             r=self.runflow(*args);self.assertEqual(r.returncode,2,r.stdout+r.stderr)
@@ -1241,8 +1249,8 @@ class Integration(unittest.TestCase):
         _,state=self.result()
         check=state['current_batch']['checks'][-1]
         self.assertEqual(check['status'],'needs_changes')
-        self.assertEqual([p['status'] for p in check['protocol_attempts']['qa-reviewer']],['rejected','valid'])
-        self.assertEqual([(f['role'],f['id']) for f in state['open_findings'] if f['role']=='qa-reviewer'],[('qa-reviewer','QA-001')])
+        self.assertEqual([p['status'] for p in check['protocol_attempts']['spec-reviewer']],['rejected','valid'])
+        self.assertEqual([(f['role'],f['id']) for f in state['open_findings'] if f['role']=='spec-reviewer'],[('spec-reviewer','SPEC-001')])
     def test_provider_resume(self):
         self.config['provider_retry_limit']=1;self.save_config();self.commit()
         r=self.runflow(scenario='provider');self.assertEqual(r.returncode,4,r.stdout+r.stderr);id_,s=self.result();self.assertEqual((s['status'],s['attempt']),('PROVIDER_ERROR',0))
@@ -1312,6 +1320,32 @@ class Integration(unittest.TestCase):
         id_,state=self.result();run=self.root/'.workflow'/id_
         state['reviewed_workspace']='old-approval';flow.dump(run/'state.json',state)
         return id_,run,state
+    def test_rehash_old_qa_owner_then_spec_closes_original_id(self):
+        id_,run,state=self.rehash_checkpoint()
+        issue=state['open_findings'][-1]
+        issue.update(role='qa-reviewer',id='QA-42')
+        batch=state['current_batch']=state['batches'][-1]
+        reports=batch['checks'][-1]['reports']
+        reports['qa-reviewer']=reports.pop('spec-reviewer')
+        reports['qa-reviewer']['finding_ids']=['QA-42']
+        flow.dump(run/'state.json',state)
+        self.config['timeout_seconds']=21;self.save_config()
+        r=self.runflow('--resume',id_,'--rehash-configs')
+        self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+        r=self.runflow('--resume',id_)
+        self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+        after=self.result()[1]
+        self.assertEqual(after['batches'][0]['checks'][0]['reports'],reports)
+        self.assertFalse(after['open_findings'])
+        final=after['feature_acceptance']['reports']
+        self.assertEqual(set(final),{'code-reviewer','security-reviewer','spec-reviewer'})
+        self.assertEqual(final['spec-reviewer']['resolved_findings'],['QA-42'])
+        cmd=json.loads((run/'002-spec-reviewer-e002-h001.command.json').read_text())
+        prompt=cmd['argv'][-1]
+        self.assertIn('FR-',prompt);self.assertIn('SC-',prompt)
+        context=json.loads(prompt.split('Batch protocol context: ')[-1].splitlines()[0])
+        self.assertEqual(context['own_open_findings'],[{**issue,'role':'spec-reviewer'}])
+
     def test_rehash_configs_then_resume_with_fresh_reviews(self):
         id_,run,state=self.rehash_checkpoint()
         self.config['timeout_seconds']=21;self.save_config()

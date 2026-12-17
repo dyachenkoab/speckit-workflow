@@ -9,6 +9,16 @@ sys.path.insert(0,str(SETUP.parent/'automation'))
 import implement as workflow
 
 class PromptContractTest(unittest.TestCase):
+    def test_spec_reviewer_covers_requirements_and_test_quality(self):
+        self.assertEqual(workflow.REVIEWERS,('code-reviewer','security-reviewer','spec-reviewer'))
+        for major in (1,2):
+            header,body=installer.agent_text('spec-reviewer',major).split('\n---\n',1)
+            self.assertNotIn('shell',header)
+            self.assertNotIn('bash',header)
+            for requirement in ('constitution','contracts','spec.md','plan.md','tasks.md','FR-','SC-',
+                                'scope=batch','scope=feature','SPEC_BLOCKED','SPEC-','[X]','Ноль выбранных тестов'):
+                self.assertIn(requirement,body)
+
     def test_only_implementer_gets_stdout_three_way_comparison(self):
         for major in (1,2):
             with self.subTest(major=major):
@@ -158,7 +168,7 @@ class InstallerTest(unittest.TestCase):
             command=[sys.executable,str(SETUP),'--project',str(root),'--opencode',str(binary)]
             def run(*args): return subprocess.run(command+list(args),capture_output=True,text=True,timeout=15)
             result=run(); self.assertEqual(result.returncode,0,result.stderr)
-            agent=root/'.opencode/agents/sdd-qa-reviewer.md'
+            agent=root/'.opencode/agents/sdd-spec-reviewer.md'
             legacy=('Последняя строка — один однострочный JSON без Markdown; поля только verdict, summary, findings, кроме question для HITL:\n'
                     '{"verdict":"APPROVED","summary":"Проверенные требования и ограничения проверки","findings":[]}\n')
             start='---\npermission:\n  edit: deny\n---\nМои инструкции.\n'
@@ -168,7 +178,7 @@ class InstallerTest(unittest.TestCase):
             uncertain=start+legacy.replace('Проверенные требования','Пользовательский пример')+end
             agent.write_text(uncertain)
             refused=run(*args);self.assertEqual(refused.returncode,2,refused.stdout+refused.stderr)
-            self.assertIn('sdd-qa-reviewer.md',refused.stderr)
+            self.assertIn('sdd-spec-reviewer.md',refused.stderr)
             self.assertEqual(agent.read_text(),uncertain)
             self.assertEqual(script.read_text(),'old code')
             original=(start+legacy+end).replace('\n','\r\n').encode();agent.write_bytes(original);agent.chmod(0o640)
@@ -190,16 +200,27 @@ class InstallerTest(unittest.TestCase):
             command=[sys.executable,str(SETUP),'--project',str(root),'--opencode',str(binary)]
             def run(*args): return subprocess.run(command+list(args),capture_output=True,text=True,timeout=15)
             result=run(); self.assertEqual(result.returncode,0,result.stderr)
-            config=root/'automation/speckit/config.json'; original=json.loads(config.read_text()); original['max_iterations']=99; config.write_text(json.dumps(original))
+            config=root/'automation/speckit/config.json'; original=json.loads(config.read_text()); original['max_iterations']=99
             self.assertIsNone(original['feature_review_base'])
             self.assertIsNone(original['implementer_timeout_seconds'])
+            self.assertEqual(set(original['models']),{'implementer','code-reviewer','security-reviewer','spec-reviewer'})
+            spec=root/'.opencode/agents/sdd-spec-reviewer.md'
+            qa=root/'.opencode/agents/sdd-qa-reviewer.md'
+            self.assertFalse(qa.exists())
+            spec.rename(qa);qa.write_text('Custom QA instructions')
+            original['models'].pop('spec-reviewer')
+            original['models']['qa-reviewer']='fixture/old-model'
+            config.write_text(json.dumps(original))
             self.assertEqual(subprocess.run(['git','check-ignore','-q','automation/speckit/handoff.json'],cwd=root).returncode,0)
             agent=root/'.opencode/agents/sdd-implementer.md'; agent.write_text(agent.read_text()+'\nMy custom instructions\n'); exact=agent.read_bytes()
             self.assertIn(b'\npermissions:\n',exact)
             script=root/'automation/speckit/implement.py'; script.write_text('old code')
             self.assertNotEqual(run().returncode,0)
             result=run('--upgrade'); self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-            self.assertEqual(agent.read_bytes(),exact); self.assertEqual(json.loads(config.read_text())['max_iterations'],99)
+            self.assertEqual(qa.read_text(),'Custom QA instructions')
+            self.assertEqual(spec.read_text(),installer.agent_text('spec-reviewer',2))
+            self.assertEqual(json.loads(config.read_text()),original)
+            self.assertEqual(agent.read_bytes(),exact)
             self.assertNotEqual(script.read_text(),'old code'); self.assertIn('Backups:',result.stdout)
             backup=Path(next(line.split('Backups: ',1)[1] for line in result.stdout.splitlines() if line.startswith('Backups: ')))
             self.assertEqual((backup/'automation/speckit/implement.py').read_text(),'old code')
