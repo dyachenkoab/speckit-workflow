@@ -4,7 +4,7 @@
     "implementer": "",
     "code-reviewer": "",
     "security-reviewer": "",
-    "qa-reviewer": ""
+    "spec-reviewer": ""
   },
   "gate_commands": [],
   "timeout_seconds": 1800,

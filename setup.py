@@ -2,7 +2,7 @@
 """Install files without overwriting existing user configuration."""
 import argparse, json, shutil, subprocess, tempfile
 from pathlib import Path
-from automation.implement import IMPLEMENTATION_CONTRACT, REVIEW_CONTRACT, REVIEWERS, LEGACY_REVIEWER_BLOCK, LEGACY_REVIEWER_FORMAT, opencode_major
+from automation.implement import IMPLEMENTATION_CONTRACT, REVIEW_CONTRACT, SPEC_REVIEW_CONTRACT, REVIEWERS, LEGACY_REVIEWER_BLOCK, LEGACY_REVIEWER_FORMAT, opencode_major
 
 HERE = Path(__file__).resolve().parent
 ROLES = {
@@ -52,9 +52,7 @@ SOLID/DRY/KISS сами по себе не основание для замеч�
 Не называй worktree, хеширование или read-only промпт полноценной песочницей.
 Не объявляй принятый риск новой уязвимостью без изменения условий или нового пути атаки. Не выдавай отсутствие теста за доказанный exploit.
 Предлагай минимальное исправление и безопасную проверку без реальных секретов, production-данных и сигналов посторонним процессам.''',
- 'qa-reviewer': '''## Проверка приёмки
-
-Сопоставь каждый критерий активных задач с реализацией, различающим тестом и доступным результатом Quality Gate. Проверяй также задачи [X].
+ 'spec-reviewer': SPEC_REVIEW_CONTRACT+'''
 Проверь применимые негативные и граничные сценарии, совместимость данных, error, timeout, cancel, retry и shutdown.
 Число passed не доказывает покрытие: проверь фильтр теста, пропуски и целевую причину RED/мутации. Ноль выбранных тестов, ошибка компиляции или случайный panic не подтверждают поведение.
 Проверь независимость наблюдения от страховочного cleanup: ошибка чтения не равна пустому результату, timeout/abort/сигнал не равны подтверждённому завершению.
