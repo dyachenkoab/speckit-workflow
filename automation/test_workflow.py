@@ -216,7 +216,8 @@ if scenario in ('batches','formatted-batches','batch-final-reject','batches-igno
   else:
    report={'verdict':'APPROVED','summary':'Completed batch checked; remaining task is not a defect','findings':[]}
    if scenario=='batch-final-reject' and role=='qa-reviewer' and json.loads(next((root/'.workflow').glob('*/state.json')).read_text())['attempt']==2:
-    report={'verdict':'REQUEST_CHANGES','summary':'Missing mandatory final evidence','findings':['Final integration scenario is unverified']}
+    report={'verdict':'REQUEST_CHANGES','summary':'Missing mandatory final evidence','findings':['Final integration scenario is unverified'],
+            'next_check':{'criterion':'Second check','probe':'verify correction','expected':'ready'}}
   emit(report,scenario=='formatted-batches')
 if scenario in ('batch-unchecked','batch-outside','batch-early','batch-revalidate','batch-escape','protocol-defer','protocol-defer-missing','protocol-defer-final','protocol-final'):
  if role=='implementer':
@@ -534,6 +535,22 @@ class Integration(unittest.TestCase):
         self.assertIn('batch plan',r.stderr)
         self.assertFalse(list((self.root/'.workflow').glob('*/*implementer*.command.json')))
 
+    def test_last_batch_stays_scoped_until_feature_acceptance(self):
+        self.config['gate_commands'].append([sys.executable,'-c','import os;print("SCOPE="+str(os.environ.get("SPECKIT_GATE_TASKS")))'])
+        self.save_config()
+        self.put('specs/001-example/tasks.md','- [ ] T001 Last\nBatch: T001 | Last check\n')
+        self.commit()
+        r=self.runflow('--max-iterations','1',scenario='batch-unchecked')
+        self.assertEqual(r.returncode,1,r.stdout+r.stderr)
+        id_,_=self.result()
+        r=self.runflow('--resume',id_,'--one-batch',scenario='batch-revalidate')
+        self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+        self.assertEqual(self.result()[1]['status'],'BATCH_ACCEPTED')
+        for i in (1,2):
+            with self.subTest(iteration=i):
+                log=self.root/'.workflow'/id_/f'{i:03d}-gate-e{i:03d}.stdout'
+                self.assertIn('\nSCOPE=T001\n',log.read_text())
+
     def test_stop_after_first_approved_step_and_resume_in_order(self):
         self.config['gate_commands'].append([sys.executable,'-c','import os;print("SCOPE="+str(os.environ.get("SPECKIT_GATE_TASKS")))'])
         self.save_config()
@@ -745,6 +762,41 @@ class Integration(unittest.TestCase):
         self.assertEqual((commit['sha'],commit['recovered']),(head,True))
         subjects=self.git('log','--format=%s').decode().splitlines()
         self.assertEqual(len([s for s in subjects if s.startswith('B001:')]),1)
+    def test_fresh_run_after_accepted_prefix_reviews_whole_feature(self):
+        self.config['feature_review_base']=self.git('rev-parse','HEAD').decode().strip()
+        self.save_config()
+        self.put('app.py','draft')
+        self.put('specs/001-example/tasks.md','- [X] T001 First\n- [ ] T002 Second\nBatch: T001 | First check\nBatch: T002 | Second check\n')
+        self.commit()
+        r=self.runflow()
+        self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+        id_,state=self.result()
+        self.assertEqual(state['feature_acceptance']['batch'],'B002')
+        self.assertIn('-initial',(self.root/'.workflow'/id_/'diff.txt').read_text())
+
+    def test_doctor_rejects_unrelated_or_symbolic_review_base(self):
+        other=self.git('commit-tree','HEAD^{tree}','-m','unrelated').decode().strip()
+        self.git('tag','-a','release','-m','tag object')
+        for base in ('HEAD',other,self.git('rev-parse','release').decode().strip()):
+            with self.subTest(base=base):
+                self.config['feature_review_base']=base
+                self.save_config()
+                r=self.runflow('--doctor')
+                self.assertEqual(r.returncode,2,r.stdout+r.stderr)
+                self.assertIn('feature_review_base',r.stderr)
+
+    def test_rehash_cannot_hide_commits_from_final_review(self):
+        self.commit_config();self.two_tasks()
+        r=self.runflow('--max-iterations','1',scenario='batches')
+        self.assertEqual(r.returncode,1,r.stdout+r.stderr)
+        id_,state=self.result()
+        self.config['feature_review_base']=self.git('rev-parse','HEAD').decode().strip()
+        self.save_config()
+        r=self.runflow('--resume',id_,'--rehash-configs')
+        self.assertEqual(r.returncode,2,r.stdout+r.stderr)
+        self.assertIn('feature_review_base',r.stderr)
+        self.assertEqual(self.result()[1],state)
+
     def test_final_review_diff_spans_committed_batches(self):
         self.commit_config();self.two_tasks()
         r=self.runflow(scenario='batches');self.assertEqual(r.returncode,0,r.stdout+r.stderr)
@@ -880,6 +932,39 @@ class Integration(unittest.TestCase):
     def test_unknown_finding_closure_is_rejected(self):
         r=self.runflow(scenario='batch-unknown-closure');self.assertEqual(r.returncode,2,r.stdout+r.stderr)
         self.assertIn('Unknown resolved finding',r.stderr)
+    def test_handoff_carries_blockers_but_not_approvals(self):
+        self.put('specs/001-example/tasks.md','- [ ] T001 First\nBatch: T001 | First check\n')
+        self.commit()
+        issue={'role':'qa-reviewer','id':'QA-1','text':'Missing proof','batch':'B015'}
+        self.put('automation/speckit/handoff.json',json.dumps({
+            'feature':'specs/001-example','head':self.git('rev-parse','HEAD').decode().strip(),
+            'open_findings':[{**issue,'deferral':{'tasks':['T999']}}],'feature_acceptance':{'batch':'B015'}}))
+        r=self.runflow('--one-batch',scenario='batch-revalidate')
+        self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+        id_,state=self.result()
+        cmd=json.loads((self.root/'.workflow'/id_/'001-implementer-e001-h001.command.json').read_text())
+        context=json.loads(cmd['argv'][-1].split('Batch protocol context: ')[-1].splitlines()[0])
+        self.assertEqual(context['open_findings'],[issue])
+        self.assertNotIn('feature_acceptance',state)
+        self.assertEqual(state['current_batch']['checks'][0]['reports']['qa-reviewer']['resolved_findings'],['QA-1'])
+        self.assertFalse(state['open_findings'])
+        r=self.runflow('--resume',id_,scenario='batch-early')
+        self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+        self.assertEqual(self.result()[1]['feature_acceptance']['reports']['qa-reviewer']['resolved_findings'],[])
+
+    def test_invalid_handoff_stops_before_creating_run(self):
+        issue={'role':'qa-reviewer','id':'QA-1','text':'Missing proof','batch':'B001'}
+        valid={'feature':'specs/001-example','head':self.git('rev-parse','HEAD').decode().strip(),'open_findings':[issue]}
+        for change in ({'head':'0'*40},{'feature':'specs/other'},{'open_findings':[issue,issue]},
+                       {'open_findings':[{**issue,'id':'bad id'}]},{'open_findings':[None]},
+                       {'open_findings':[{**issue,'role':'code-reviewer'}]}):
+            with self.subTest(change=change):
+                self.put('automation/speckit/handoff.json',json.dumps({**valid,**change}))
+                r=self.runflow()
+                self.assertEqual(r.returncode,2,r.stdout+r.stderr)
+                self.assertIn('handoff',r.stderr)
+                self.assertFalse(list((self.root/'.workflow').glob('*/state.json')))
+
     def test_findings_survive_resume_and_are_explicitly_closed(self):
         r=self.runflow('--max-iterations','1');self.assertEqual(r.returncode,1,r.stdout+r.stderr)
         id_,before=self.result();self.assertEqual(len(before['open_findings']),3)
@@ -997,6 +1082,19 @@ class Integration(unittest.TestCase):
         r=self.runflow('--max-iterations','1',scenario='batch-early');self.assertEqual(r.returncode,1,r.stdout+r.stderr)
         state=self.result()[1];self.assertEqual(state['current_batch']['status'],'accepted')
         self.assertNotIn('feature_acceptance',state)
+    def test_rejected_feature_gets_scoped_review_before_new_acceptance(self):
+        self.put('specs/001-example/tasks.md','- [ ] T001 First\n- [ ] T002 Second\nBatch: T001 | First check\nBatch: T002 | Second check\n')
+        self.config['gate_commands'].append([sys.executable,'-c','import os;print("SCOPE="+str(os.environ.get("SPECKIT_GATE_TASKS")))'])
+        self.save_config();self.commit()
+        r=self.runflow(scenario='batch-final-reject')
+        self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+        id_,state=self.result()
+        self.assertEqual(state['feature_acceptance']['iteration'],4)
+        self.assertFalse(state['open_findings'])
+        for i,scope in enumerate(('T001','None','T001 T002','None'),1):
+            log=self.root/'.workflow'/id_/f'{i:03d}-gate-e001.stdout'
+            self.assertIn('\nSCOPE='+scope+'\n',log.read_text())
+
     def test_final_feature_review_can_reject_after_earlier_batch_acceptance(self):
         self.two_tasks()
         r=self.runflow('--max-iterations','2',scenario='batch-final-reject');self.assertEqual(r.returncode,1,r.stdout+r.stderr)
@@ -1040,6 +1138,23 @@ class Integration(unittest.TestCase):
         for role in flow.REVIEWERS:
             resolved=state['batches'][0]['checks'][0]['reports'][role]['resolved_findings']
             self.assertEqual(len(resolved),1);self.assertTrue(resolved[0].startswith('LEGACY-'))
+    def test_implementer_timeout_does_not_extend_reviews_or_gate(self):
+        self.config['implementer_timeout_seconds']=7200
+        self.save_config()
+        self.put('specs/001-example/tasks.md','- [ ] T001 First\n- [ ] T002 Second\nBatch: T001 | First check\nBatch: T002 | Second check\n')
+        self.commit()
+        r=self.runflow('--one-batch','--debug',scenario='batches')
+        self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+        limits={}
+        for path in (self.root/'.workflow/debug').glob('*/*-process.command.json'):
+            trace=json.loads(path.read_text()); args=trace['argv']
+            if '--agent' in args: limits[args[args.index('--agent')+1]]=trace['timeout']
+            elif any(arg.endswith('/verify.py') for arg in args): limits['gate']=trace['timeout']
+        self.assertEqual(limits,{'sdd-implementer':7200,'gate':20,**{'sdd-'+r:20 for r in flow.REVIEWERS}})
+        self.config['implementer_timeout_seconds']=True
+        self.save_config()
+        self.assertIn('implementer_timeout_seconds',self.runflow('--doctor').stderr)
+
     def test_timeout_reason_is_saved(self):
         self.config['timeout_seconds']=1;self.save_config();self.commit()
         r=self.runflow(scenario='timeout');self.assertEqual(r.returncode,2,r.stdout+r.stderr)
@@ -1062,6 +1177,13 @@ class Integration(unittest.TestCase):
         r=self.runflow(scenario='modify-review');self.assertEqual(r.returncode,2,r.stdout+r.stderr);self.assertIn('modified the reviewed workspace',r.stderr)
     def test_checklist_gate(self):
         self.put('specs/001-example/checklists/requirements.md','- [ ] CHK001 pending');self.commit();r=self.runflow('--doctor');self.assertEqual(r.returncode,3,r.stdout+r.stderr)
+    def test_doctor_checks_permissions_with_prefixed_version(self):
+        self.env['FAKE_VERSION']='opencode v2.5.1'
+        self.config['allow_template_fallback']=True;self.save_config()
+        r=self.runflow('--doctor')
+        self.assertEqual(r.returncode,2,r.stdout+r.stderr)
+        self.assertIn('V2 agent permissions mismatch',r.stderr)
+
     def test_v2_optin(self):
         self.env['FAKE_VERSION']='2.3.0'
         for role in ('implementer',*flow.REVIEWERS):self.put(f'.opencode/agents/sdd-{role}.md','---\npermissions: []\n---\nRole\n')

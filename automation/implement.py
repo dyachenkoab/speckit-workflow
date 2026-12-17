@@ -34,6 +34,7 @@ HERE=Path(__file__).resolve().parent
 ROOT=HERE.parents[1]
 REVIEWERS=('code-reviewer','security-reviewer','qa-reviewer')
 FINDING_PREFIXES=dict(zip(REVIEWERS,('CR-','SEC-','QA-')))
+FINDING_ID=re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}')
 LEGACY_REVIEWER_FORMAT=re.compile(r'поля\s+только\s+verdict,\s*summary,\s*findings',re.IGNORECASE)
 LEGACY_REVIEWER_BLOCK=(
     'Последняя строка — один однострочный JSON без Markdown; поля только verdict, summary, findings, кроме question для HITL:\n'
@@ -57,12 +58,13 @@ IMPLEMENTATION_CONTRACT="""## Правила текущего вызова autom
 Требование команды speckit.implement «Done When: все задачи завершены» относится только к IMPLEMENTED. Оно не запрещает закончить батч статусом CONTINUE и не требует переходить к следующему батчу.
 После проверок батча верни финальный JSON без ожидания подтверждения: CONTINUE, если остались задачи или обязательные проверки; IMPLEMENTED — только когда вся feature завершена и findings пустой.
 Для каждого нетривиального изменения поведения сначала добавь тест и запусти его до production-правки: RED должен различать отсутствующее поведение. Ошибка компиляции, случайный panic или ошибка стенда не заменяют RED. Затем минимальная реализация и GREEN; для документации без изменения поведения unit-тест не нужен.
+При переносе готовой реализации сначала сверь её с требованиями и проверь регрессии. Не переписывай работающий код и не создавай искусственный RED. Для новых дефектов и недостающего поведения проведи RED и GREEN на одних и тех же проверках.
 В summary укажи ID батча, RED-команду и причину падения, GREEN-команду и реальный exit code; для уже выполненной правки без RED честно укажи пробел и проверь различающую способность теста, не приписывай ему исторический RED. В findings CONTINUE перечисли незакрытые критерии и следующий батч. Если для выполнения критерия нужно определить поведение вне утверждённых документов, не добавляй эвристику и не расширяй трактовку: верни SPEC_BLOCKED с входом, двумя прочтениями и недостающим правилом.
 Перед изменением чекбокса проверь, что ID входит в tasks текущего батча. Перед локальным Quality Gate сравни текущие чекбоксы с current_batch.task_checks из указанного checkpoint; если есть изменения вне tasks, не запускай полный прогон до устранения расхождения. Не меняй checkpoint и не откатывай чужие правки.
 Перед [X] сопоставь каждый критерий задачи с конкретной проверкой: число passed не доказывает полноту. Проверяй фактический вывод, exit status и RPC/connect errors, если они входят в критерий; результат helper-функции не заменяет проверку внешнего поведения.
 Для гонок сначала подтверди наблюдаемую фазу каналом/barrier или состоянием; отсутствие ответа за фиксированное время не доказывает, что операция достигла нужной фазы. Deadline только ограничивает ожидание.
 Запускай проверки без фильтрующих pipeline; если pipeline необходим, включи pipefail в поддерживающем его shell и сохрани настоящий exit code проверяемой команды, а не tail/grep. Не выдавай статус последней команды за результаты предыдущих.
-Сначала используй сохранённый вывод сбоя и targeted-проверку; не повторяй полный workspace-прогон только ради grep/head. Не пропускай обязательный Quality Gate и итоговый повтор после исправления ошибки.
+Используй сохранённый вывод сбоя и адресные проверки; не дублируй Quality Gate, его запускает runner после отчёта. Полный набор запускает только runner при итоговой приёмке. Если задача явно требует локальный gate, используй только заданный scope.
 После ошибки схемы инструмента исправь аргументы по сообщению и актуальной схеме, не повторяй тот же неверный вызов. При неоднозначном edit уточни контекст, не используй replaceAll для обхода ошибки.
 
 ## Очерёдность приёмки батча
@@ -225,7 +227,10 @@ def prepare_batch(state,path,feedback,revision):
     if steps and not (previous and revalidate):
         tasks,criteria=next(((ts,cs) for ts,cs in steps if any(not checks[t] for t in ts)),steps[-1])
         if any(not checks[t] for t in tasks): revalidate=False
-    batch={'id':f'B{len(state["batches"])+1:03d}','kind':'revalidation' if revalidate else 'implementation',
+    number=int(previous['id'][1:])+1 if previous else 1
+    if steps and not revalidate:
+        number=max(number,steps.index((tasks,criteria))+1)
+    batch={'id':f'B{number:03d}','kind':'revalidation' if revalidate else 'implementation',
            'tasks':tasks,'criteria':criteria,'task_checks':checks,'status':'working','attempts':[],'checks':[]}
     state['batches'].append(batch); state['current_batch']=batch
     return batch
@@ -261,13 +266,34 @@ def declare_batch(batch,report,path,require_commit=False):
     batch.update(tasks=tasks,criteria=criteria)
     report['batch']=declared
 
+def handoff_findings(feature,head):
+    path=safe_path('automation/speckit/handoff.json')
+    if not path.exists(): return []
+    if not path.is_file(): raise Stop('Expected a regular handoff.json file')
+    data=load(path)
+    if not isinstance(data,dict) or data.get('feature')!=rel(feature) or data.get('head')!=head:
+        raise Stop('Review handoff does not match feature and HEAD')
+    if not isinstance(data.get('open_findings'),list): raise Stop('Invalid handoff open_findings')
+    fields=('role','id','text','batch')
+    findings={}
+    for f in data['open_findings']:
+        if not isinstance(f,dict) or not all(isinstance(f.get(k),str) and f[k].strip() for k in fields):
+            raise Stop('Invalid handoff finding')
+        role,id_=f['role'],f['id']
+        if (role not in REVIEWERS or not FINDING_ID.fullmatch(id_) or (role,id_) in findings
+                or not id_.startswith((FINDING_PREFIXES[role],'LEGACY-'))):
+            raise Stop('Invalid or duplicate handoff finding owner/ID')
+        # A previous snapshot cannot authorize deferrals or approvals here.
+        findings[role,id_]={k:f[k] for k in fields}
+    return list(findings.values())
+
 def review_findings(state,batch,role,report,path=None,revision=None,scope='batch'):
     missing=[k for k in ('batch','finding_ids','resolved_findings') if k not in report]
     if missing: raise ReviewProtocolError('Missing reviewer fields: '+', '.join(missing))
     if report['batch']!=batch['id']: raise ReviewProtocolError(f'Reviewer batch mismatch: expected batch string {batch["id"]}')
     ids=report.get('finding_ids'); resolved=report.get('resolved_findings')
     for values in (ids,resolved):
-        if not isinstance(values,list) or any(not isinstance(v,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}',v) for v in values) or len(set(values))!=len(values):
+        if not isinstance(values,list) or any(not isinstance(v,str) or not FINDING_ID.fullmatch(v) for v in values) or len(set(values))!=len(values):
             raise ReviewProtocolError('Invalid finding IDs/resolved_findings')
     if len(ids)!=len(report['findings']) or set(ids)&set(resolved): raise ReviewProtocolError('Contradictory finding IDs')
     owned={f['id']:f for f in state['open_findings'] if f['role']==role}
@@ -682,6 +708,10 @@ def prereq(feature,env,timeout):
             return
     raise Stop('No supported Bash/Python Spec Kit prerequisites script')
 
+def opencode_major(version):
+    match=re.search(r'\bv?([12])\.\d+\.\d+',version)
+    return int(match[1]) if match else None
+
 def preflight(args,c,feature):
     if not feature.is_relative_to(ROOT/'specs') or feature.parent != ROOT/'specs': raise Stop('This kit supports one direct feature directory under specs/')
     for p in (feature/'spec.md',feature/'plan.md',feature/'tasks.md',ROOT/'.specify/memory/constitution.md'):
@@ -698,6 +728,7 @@ def preflight(args,c,feature):
     env.pop('OPENCODE_PERMISSION',None) # prevent ambient permission override
     rc,version,err=run([binary,'--version'],env,30)
     if rc: raise Stop('Cannot read OpenCode version')
+    major=opencode_major(version)
     rc,help_,err=run([binary,'run','--help'],env,30); help_+=err
     if rc or not all(x in help_ for x in ('--agent','--format','--model')): raise Stop('Unsupported OpenCode CLI flags')
     native='--command' in help_
@@ -722,8 +753,8 @@ def preflight(args,c,feature):
         text=p.read_text(encoding='utf-8')
         if role in REVIEWERS and LEGACY_REVIEWER_FORMAT.search(text):
             raise Stop(f'Legacy reviewer report format: {rel(p)}; it forbids required fields batch, finding_ids, resolved_findings. Migrate the profile before running.')
-        if re.search(r'\b2\.\d+\.\d+',version) and '\npermissions:' not in text: raise Stop('V2 agent permissions mismatch; reinstall after migration')
-        if re.search(r'\b1\.\d+\.\d+',version) and '\npermission:' not in text: raise Stop('V1 agent permissions mismatch; reinstall after migration')
+        if major==2 and '\npermissions:' not in text: raise Stop('V2 agent permissions mismatch; reinstall after migration')
+        if major==1 and '\npermission:' not in text: raise Stop('V1 agent permissions mismatch; reinstall after migration')
     prereq(feature,env,60)
     print(f'OpenCode {version.strip()}, mode={"native" if native else "template"}, feature={rel(feature)}',flush=True)
     return env,base,native,body
@@ -739,6 +770,9 @@ def main():
         raise Stop('Use --rehash-configs only with --resume RUN_ID, separately from doctor/smoke/answer/list/max-iterations')
     if a.resume and (a.doctor or a.smoke): raise Stop('--resume is only for implementation')
     c=load(HERE/'config.json'); feature=safe_path(a.feature); timeout=int(c.get('timeout_seconds',1800)); limit=a.max_iterations if a.max_iterations is not None else int(c.get('max_iterations',12)); stagnant_limit=int(c.get('stagnation_limit',3)); batch_limit=int(c.get('max_batch_attempts',4)); reviewer_concurrency=int(c.get('reviewer_concurrency',1))
+    implementer_timeout=c.get('implementer_timeout_seconds')
+    if implementer_timeout is None: implementer_timeout=timeout
+    if type(implementer_timeout) is not int or implementer_timeout<1: raise Stop('implementer_timeout_seconds must be a positive integer')
     provider_retry_limit=c.get('provider_retry_limit',2); commit_batches=c.get('commit_batches') is True
     if not isinstance(provider_retry_limit,int) or isinstance(provider_retry_limit,bool) or not 0<=provider_retry_limit<=10: raise Stop('provider_retry_limit must be an integer 0..10')
     mode,question_limit,approval_actions=human_settings(c)
@@ -753,17 +787,28 @@ def main():
         if a.resume and not re.fullmatch(r'[0-9a-f]{12}',a.resume): raise Stop('Invalid run ID')
         d=safe_path('.workflow/'+(a.resume or uuid.uuid4().hex[:12])); statefile=d/'state.json'
         if not a.resume and not (a.doctor or a.smoke) and git('status','--porcelain','--untracked-files=normal').strip(): raise Stop('Commit approved docs/config and start from clean worktree')
-        if a.list_questions:
-            state=load(statefile)
+        if a.resume:
+            state=load(safe_path(rel(statefile)))
             if state['feature']!=rel(feature): raise Stop('Feature does not match run')
+        if a.list_questions:
             qdir=safe_path(rel(d)+'/questions')
             for f in sorted(qdir.glob('Q*.json')):
                 q=load(safe_path(rel(f))); show_question(q); print('ANSWERED' if q.get('answer') is not None else 'PENDING')
             return 0
         baseline=protected(feature,c)
+        if a.resume:
+            start_head=state.get('start_head',state['baseline']['<HEAD>'])
+        else:
+            start_head=baseline['<HEAD>']
+            initial_findings=handoff_findings(feature,start_head)
+        review_base=c.get('feature_review_base')
+        if review_base is not None:
+            if not isinstance(review_base,str) or not re.fullmatch('[0-9a-f]+',review_base) or len(review_base)!=len(start_head):
+                raise Stop('feature_review_base must be a full ancestor commit SHA')
+            ancestor=subprocess.run(['git','merge-base',review_base,start_head],cwd=ROOT,capture_output=True,text=True)
+            if ancestor.returncode or ancestor.stdout.strip()!=review_base:
+                raise Stop('feature_review_base must be a commit at or before the start of the run')
         if a.rehash_configs:
-            state=load(safe_path(rel(statefile)))
-            if state['feature']!=rel(feature): raise Stop('Feature does not match run')
             updated=rehashed_state(state,baseline,d,head_move_is_ours(state,baseline))
         env,base,native,body=preflight(a,c,feature)
         steps=batch_plan(feature/'tasks.md')
@@ -804,7 +849,7 @@ def main():
                     prompt+='Return exactly this JSON as the final line: '+json.dumps(example)
                 log=sd/case; dump(log.with_suffix('.command.json'),{'argv':cmd+[prompt],'cwd':str(ROOT)})
                 print(f'SMOKE {case} model={model or "<OpenCode default>"}',flush=True)
-                try: rc,out,err=run(cmd+[prompt],env,timeout,log)
+                try: rc,out,err=run(cmd+[prompt],env,implementer_timeout if role=='implementer' else timeout,log)
                 finally:
                     if protected(feature,c)!=baseline or workspace()!=revision: raise Stop('Smoke test modified workspace')
                 failure=provider_error(out)
@@ -819,9 +864,7 @@ def main():
                 print(f'SMOKE {case}: PASS',flush=True)
             print('SMOKE PASS (connectivity and report schema; not permissions or code review)',flush=True); return 0
         if a.resume:
-            state=load(statefile)
-            if state['feature']!=rel(feature): raise Stop('Cannot resume: feature mismatch')
-            state.setdefault('start_head',state['baseline'].get('<HEAD>'))
+            state.setdefault('start_head',start_head)
             parent_head=state['baseline'].get('<HEAD>')
             if state['baseline']!=baseline and not a.answer:
                 changed={k for k in set(state['baseline'])|set(baseline) if state['baseline'].get(k)!=baseline.get(k)}
@@ -844,7 +887,7 @@ def main():
                     baseline=protected(feature,c); state['baseline']=baseline; dump(statefile,state)
                     print(f'{batches[-1]["id"]} commit: {last["commit"]}',flush=True)
         else:
-            d.mkdir(mode=0o700); state={'feature':rel(feature),'baseline':baseline,'start_head':baseline['<HEAD>'],'attempt':0,'status':'NEW','implemented':False,'stagnant':0,'previous_workspace':None,'batches':[],'open_findings':[]}
+            d.mkdir(mode=0o700); state={'feature':rel(feature),'baseline':baseline,'start_head':start_head,'attempt':0,'status':'NEW','implemented':False,'stagnant':0,'previous_workspace':None,'batches':[],'open_findings':initial_findings}
             dump(statefile,state); atomic(d/'feedback.json','[]\n')
         qdir=safe_path(rel(d)+'/questions'); qdir.mkdir(mode=0o700,exist_ok=True)
         def questions():
@@ -879,7 +922,7 @@ def main():
         state['execution']=state.get('execution',0)+1
         dump(statefile,state)
         print('RUN_ID='+d.name,flush=True)
-        debug(f'RUN_ID={d.name} state={state["status"]} timeout={timeout} max_iterations={limit}')
+        debug(f'RUN_ID={d.name} state={state["status"]} timeout={timeout} implementer_timeout={implementer_timeout} max_iterations={limit}')
         def check():
             try: after=protected(feature,c)
             except Stop as e:
@@ -921,7 +964,7 @@ def main():
             print(f'[{idx}] {role}',flush=True)
             log=agent_log(role,idx,turn,report_attempt,provider_attempt,verdict_retry)
             dump(log.with_suffix('.command.json'),{'argv':cmd,'cwd':str(ROOT),'model':model})
-            try: rc,out,err=run(cmd,env,timeout,log)
+            try: rc,out,err=run(cmd,env,implementer_timeout if role=='implementer' else timeout,log)
             finally: check()
             return finish_agent(role,rc,out,err,log)
         def full_agent_prompt(role,prompt):
@@ -1022,15 +1065,15 @@ def main():
                 findings=state['open_findings']
                 if steps:
                     step=steps.index((batch['tasks'],batch['criteria']))
-                    if step<len(steps)-1:
-                        gate_env['SPECKIT_GATE_TASKS']=' '.join(t for ts,_ in steps[:step+1] for t in ts)
+                    gate_env['SPECKIT_GATE_TASKS']=' '.join(t for ts,_ in steps[:step+1] for t in ts)
                     prompt=(f'SPECKIT_BATCH: implement only the assigned step; stop for review. {common} '
                             f'Checkpoints and full history (reference): {rel(statefile)}, {rel(d)}/feedback.json, {rel(d)}/quality-gate.txt. '
                             'Never edit requirements. Start with the first unmet criterion; do not implement later steps.')
-                    prompt+=f"\nLocal gate (same scope as runner): SPECKIT_GATE_TASKS='{gate_env.get('SPECKIT_GATE_TASKS','')}' python3 -B automation/speckit/verify.py"
-                    findings=[f for f in findings if f['batch']==batch['id'] or set(f.get('deferral',{}).get('tasks',[])) & set(batch['tasks'])]
+                    prompt+=f"\nUse targeted probes only. If local batch evidence is required: SPECKIT_GATE_TASKS='{gate_env['SPECKIT_GATE_TASKS']}' python3 -B automation/speckit/verify.py"
+                    findings=[f for f in findings if not f.get('deferral') or set(f['deferral']['tasks']) & set(batch['tasks'])]
                     for role,r in (batch['checks'][-1]['reports'] if batch['checks'] else {}).items():
                         if r.get('next_check'): prompt+='\n'+role+': '+json.dumps(r['next_check'],ensure_ascii=False)
+                prompt+='\nOnly the runner runs the full suite at feature acceptance. Pending runner checks and reviews alone are not a reason to report CONTINUE.'
                 prompt+='\nBatch protocol context: '+json.dumps({'batch':{k:batch[k] for k in ('id','kind','tasks','criteria')},'open_findings':findings},ensure_ascii=False)+'\n'
                 # The report names the scope; a missing or malformed declaration is
                 # corrected once against the same work, never inferred from edits.
@@ -1061,7 +1104,12 @@ def main():
                 candidate_tree=snapshot_tree(changed_paths())
                 question_snapshot={f.name:file_hash(f) for f in qdir.iterdir() if f.is_file()}
                 checkpoint={p.name:file_hash(p) for p in (statefile,d/'feedback.json')}
-                if not task_info(taskpath)[1]: gate_env.pop('SPECKIT_GATE_TASKS',None)
+                # First verify corrections to a rejected batch, then request full acceptance.
+                rework=steps and batch['status']=='needs_changes' and findings
+                final_review=(not rework and developer_report['verdict']=='IMPLEMENTED'
+                              and not developer_report['findings'] and not task_info(taskpath)[1])
+                if final_review: gate_env.pop('SPECKIT_GATE_TASKS',None)
+                elif not steps: gate_env['SPECKIT_GATE_TASKS']=' '.join(batch['tasks'])
                 try: rc,out,err=run([sys.executable,str(HERE/'verify.py')],gate_env,timeout,d/f'{i:03d}-gate-e{state["execution"]:03d}')
                 finally:
                     check()
@@ -1073,12 +1121,11 @@ def main():
                 atomic(d/'quality-gate.txt',f'EXIT CODE: {rc}\n'+out+'\n'+err)
                 partial.append({'gate_exit':rc,'gate_log':rel(d/'quality-gate.txt')})
                 dump(d/'feedback.json',prior_feedback+partial)
-                final_review=not task_info(taskpath)[1] and developer_report['verdict']=='IMPLEMENTED'
                 receipt={'execution':state['execution'],'iteration':i,'workspace':revision,'gate_exit':rc,
                          'environment':environment_revision(state),'scope':'feature' if final_review else 'batch',
                          'candidate_tree':candidate_tree,'reports':{},'protocol_attempts':{},'status':'reviewing'}
                 batch['checks'].append(receipt); dump(statefile,state)
-                diff_base=state.get('start_head') if final_review else 'HEAD'
+                diff_base=(review_base or state['start_head']) if final_review else 'HEAD'
                 diff=git('diff','--no-ext-diff','--no-textconv',diff_base,'--').decode('utf-8','replace')
                 untracked=git('ls-files','--others','--exclude-standard').decode('utf-8','replace')
                 atomic(d/'diff.txt',diff+'\nUNTRACKED FILES (read contents separately):\n'+untracked)
@@ -1173,7 +1220,7 @@ def main():
                         baseline=protected(feature,c); state['baseline']=baseline; dump(statefile,state)
                         feedback[-1]['commit']=receipt['commit']; dump(d/'feedback.json',feedback)
                     print(f'{batch["id"]} accepted; tasks={batch["tasks"]}; attempts={len(batch["attempts"])}; iteration={i}; workspace={revision}; commit={receipt.get("commit",{}).get("status","off")}',flush=True)
-                if accepted and final_review and not developer_report['findings']:
+                if accepted and final_review:
                     state['feature_acceptance']={'batch':batch['id'],**receipt}
                     state['status']='SUCCESS'; state.pop('last_error',None); state['reviewed_workspace']=revision; dump(statefile,state); print('SUCCESS — ready for human acceptance'); return 0
                 if accepted and a.one_batch:

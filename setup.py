@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Install files without overwriting existing user configuration."""
-import argparse, json, re, shutil, subprocess, tempfile
+import argparse, json, shutil, subprocess, tempfile
 from pathlib import Path
-from automation.implement import IMPLEMENTATION_CONTRACT, REVIEW_CONTRACT, REVIEWERS, LEGACY_REVIEWER_BLOCK, LEGACY_REVIEWER_FORMAT
+from automation.implement import IMPLEMENTATION_CONTRACT, REVIEW_CONTRACT, REVIEWERS, LEGACY_REVIEWER_BLOCK, LEGACY_REVIEWER_FORMAT, opencode_major
 
 HERE = Path(__file__).resolve().parent
 ROLES = {
@@ -10,15 +10,13 @@ ROLES = {
 
 Следуй установленной команде speckit.implement и утверждённым документам.
 Приоритет: constitution → contracts → spec.md → plan.md → tasks.md; учитывай research и data-model.
-Rust: toolchain в `/usr/lib/rust-1.92/bin`. Для shell-команд `cargo` используй
-`PATH=/usr/lib/rust-1.92/bin:$PATH`; не переустанавливай Rust и не меняй
-`rust-toolchain.toml` только ради PATH.
+Используй окружение и версии инструментов проекта; не меняй их только ради PATH.
 Начни с назначенного критерия, next_check и решений человека. `.workflow/<RUN_ID>/feedback.json` и quality-gate.txt — полный журнал для уточнения конкретного сбоя.
 
 - До правок прочитай затронутый код и найди все вызывающие пути через grep/glob. Исправляй общую причину, а не отдельный симптом.
 - Делай минимальное полное изменение: существующий механизм предпочтительнее новой зависимости, слоя или настройки. Соблюдай стиль и локализацию проекта.
 - Проверь применимые error, timeout, cancel, retry и shutdown. Ошибки чтения и неподтверждённый cleanup не выдавай за успех; сохраняй наблюдения до страховочной уборки.
-- Выполняй относящиеся проверки и настроенный Quality Gate. Не расширяй прогон без основания, но не пропускай обязательные проверки. Не ослабляй тесты и гейты ради зелёного результата.
+- Не ослабляй тесты и гейты ради зелёного результата. Для трёхстороннего сравнения временных копий используй `git merge-file -p --zdiff3 -- current base incoming` (только stdout) или `diff3 -m current base incoming`.
 - Проверяй замечания, включая задачи [X], и сохраняй их ID. Несогласие обосновывай исходниками и требованием, а не предположением. Не принимай новые продуктовые или архитектурные решения.
 
 Не меняй утверждённые документы; разрешены только чекбоксы существующих Tnnn активного tasks.md после проверки критериев.
@@ -103,6 +101,7 @@ NEEDS_INPUT — не хватает операционных сведений. N
 
 def agent_text(name, major):
     dev = name == 'implementer'
+    compare='git merge-file -p --zdiff3 -- *'
     if major == 2:
         rules = [('*','*','deny')]+[(a,'*','allow') for a in ('read','glob','grep')]
         if dev:
@@ -114,6 +113,7 @@ def agent_text(name, major):
             rules.append(('edit','specs/*/tasks.md','allow'))
             for cmd in ('git push*','git commit*','git merge*','git reset*','git checkout*','git switch*','git add*','git clean*'):
                 rules.append(('shell',cmd,'deny'))
+            rules.append(('shell',compare,'allow'))
         header = 'permissions:\n'+''.join(f'  - action: {json.dumps(a)}\n    resource: {json.dumps(r)}\n    effect: {e}\n' for a,r,e in rules)
     else:
         header = 'permission:\n  "*": deny\n  read: allow\n  glob: allow\n  grep: allow\n  list: allow\n'
@@ -124,6 +124,7 @@ def agent_text(name, major):
             header += '    "specs/*/tasks.md": allow\n  bash:\n    "*": allow\n'
             for cmd in ('git push*','git commit*','git merge*','git reset*','git checkout*','git switch*','git add*','git clean*'):
                 header += f'    {json.dumps(cmd)}: deny\n'
+            header += f'    {json.dumps(compare)}: allow\n'
     return '---\ndescription: '+name+' for autonomous Spec Kit workflow\nmode: primary\n'+header+'---\n\n'+ROLES[name]+('' if dev else REVIEW)+'\n\n'+HITL_ADDENDUM
 
 def main():
@@ -138,9 +139,9 @@ def main():
     binary=shutil.which(args.opencode)
     if not binary: p.error('OpenCode executable not found')
     version=subprocess.check_output([binary,'--version'],cwd=root,text=True).strip()
-    m=re.search(r'\b([12])\.\d+\.\d+',version); major=args.major or (int(m[1]) if m else None)
+    detected=opencode_major(version); major=args.major or detected
     if not major: p.error('Cannot detect OpenCode major; supply --major 1 or 2 after checking version')
-    if args.major and m and int(m[1]) != major: p.error('Explicit major does not match binary')
+    if detected and detected!=major: p.error('Explicit major does not match binary')
     files={f'.opencode/agents/sdd-{name}.md':agent_text(name,major).encode() for name in ROLES}
     for name in ('implement.py','verify.py','config.example.json','test_workflow.py'):
         files[f'automation/speckit/{name}']=(HERE/'automation'/name).read_bytes()
@@ -190,6 +191,8 @@ def main():
         dest.parent.mkdir(parents=True,exist_ok=True); dest.write_bytes(data)
     ignore=root/'.gitignore'; content=ignore.read_text() if ignore.exists() else ''
     missing=[v for v in ('/.workflow/','/automation/speckit/__pycache__/') if v not in content.splitlines()]
+    if not args.upgrade and '/automation/speckit/handoff.json' not in content.splitlines():
+        missing.append('/automation/speckit/handoff.json')
     if missing:
         with ignore.open('a') as f: f.write('\n'+'\n'.join(missing)+'\n')
     print(f'Installed for OpenCode {version}. Configure {config}; then run doctor and tests.')
